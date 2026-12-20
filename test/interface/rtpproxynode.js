@@ -6,6 +6,7 @@ tests.
 */
 
 const expect = require( "chai" ).expect
+const net = require( "net" )
 const mockserver = require( "../mock/mockproxyserver" )
 const prtp = require( "../../index" ).projectrtp
 const message = require( "../../lib/message" )
@@ -198,6 +199,25 @@ describe( "rtpproxy node", function() {
     expect( recvedmsgs[ 2 ].action ).to.equal( "close" )
     
 
+  } )
+
+  it( "listen and survive a server resetting its connection", async function() {
+
+    const ourport = 45333
+    const ournode = await prtp.node.listen( "127.0.0.1", ourport )
+
+    const sock = net.createConnection( ourport, "127.0.0.1" )
+    await new Promise( ( resolve ) => sock.on( "connect", resolve ) )
+    while( 0 === ournode.connections.size ) await new Promise( ( resolve ) => setTimeout( resolve, 5 ) )
+
+    /* A reset, not a close: the node's end gets ECONNRESET, as when the
+      server crashes. Unheard, that error is thrown and the node exits. */
+    sock.resetAndDestroy()
+
+    while( 0 < ournode.connections.size ) await new Promise( ( resolve ) => setTimeout( resolve, 5 ) )
+    await new Promise( ( resolve ) => setTimeout( resolve, 50 ) )
+
+    ournode.destroy()
   } )
 
   it( "bad method on node", async function() {
