@@ -145,7 +145,7 @@ jobs:
       prerelease: ${{ steps.tag.outputs.prerelease }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history and every branch: the steps below need the default
           # branch (origin/main, or origin/master where that is the default)
@@ -349,7 +349,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Nothing after checkout uses git, so don't leave the token in .git/config.
           persist-credentials: false
@@ -357,14 +357,19 @@ jobs:
           # submodule needs it there. SUBMODULES (above) says whether to.
           submodules: ${{ env.SUBMODULES }}
 
+      # Third-party actions are pinned to a full commit, since a tag can be moved
+      # and a moved one would run in the build. The version is in the comment; bump
+      # both together. The buildkit image is pinned by digest for the same reason.
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       # Labels only (source, revision, version). The one tag the image gets
       # is written by `merge`.
       - name: Docker metadata
         id: meta
-        uses: docker/metadata-action@v6
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
           flavor: latest=false
@@ -382,7 +387,7 @@ jobs:
       # in the image. A release is rare, and a build from nothing costs it a
       # few minutes.
       - name: Build for the start-up check
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -441,14 +446,14 @@ jobs:
           exit 1
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Push by digest
         id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -458,14 +463,18 @@ jobs:
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Export digest
+        # The file is named for the digest and says which platform it was built
+        # for and how many platforms this run builds, for `merge` to check.
         env:
           DIGEST: ${{ steps.build.outputs.digest }}
+          PLATFORM: ${{ matrix.platform }}
+          TOTAL: ${{ strategy.job-total }}
         run: |
           mkdir -p /tmp/digests
-          touch "/tmp/digests/${DIGEST#sha256:}"
+          printf '%s %s\n' "$PLATFORM" "$TOTAL" > "/tmp/digests/${DIGEST#sha256:}"
 
       - name: Upload digest
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           # One name per platform, however many the settings list.
           name: digests-${{ strategy.job-index }}
@@ -483,20 +492,61 @@ jobs:
 
     steps:
       - name: Download digests
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: /tmp/digests
           pattern: digests-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v4
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # What is published is the digests this run built, and nothing else:
+      # one per platform, each a different platform, each really that platform
+      # in the registry. `digests-*` matches any artifact of that name, so
+      # without this a stray or extra one would be put in the manifest.
+      - name: Check the digests
+        working-directory: /tmp/digests
+        run: |
+          shopt -s nullglob
+          files=(*)
+          total=""
+          seen=" "
+          for digest in "${files[@]}"; do
+            [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Unexpected file in the digests: $digest"; exit 1; }
+            read -r platform count extra < "$digest" || true
+            [ -n "$platform" ] && [ -n "$count" ] && [ -z "$extra" ] || { echo "::error::The digest $digest has no platform and total recorded."; exit 1; }
+            [[ "$count" =~ ^[0-9]+$ ]] || { echo "::error::The digest $digest records a bad total: $count"; exit 1; }
+            if [ -z "$total" ]; then total=$count; fi
+            [ "$count" = "$total" ] || { echo "::error::The digests disagree on how many platforms were built ($count and $total)."; exit 1; }
+            case "$seen" in
+              *" $platform "*) echo "::error::Two digests are for $platform."; exit 1 ;;
+            esac
+            seen="$seen$platform "
+            # What the registry says the image is, not what the file says.
+            actual=$(docker buildx imagetools inspect "$IMAGE@sha256:$digest" \
+              --format '{{.Image.OS}}/{{.Image.Architecture}}{{if .Image.Variant}}/{{.Image.Variant}}{{end}}') \
+              || { echo "::error::$IMAGE@sha256:$digest is not a single-platform image."; exit 1; }
+            # A variant (linux/arm64/v8) is not in the settings' platforms unless
+            # the settings name it.
+            case "$platform" in
+              "$actual"|"$(cut -d/ -f1-2 <<< "$actual")") ;;
+              *) echo "::error::The digest $digest was built for $platform but the image is $actual."; exit 1 ;;
+            esac
+          done
+          [ "${#files[@]}" -gt 0 ] && [ "${#files[@]}" = "$total" ] || {
+            echo "::error::${#files[@]} digest(s) found, but this run built ${total:-0} platform(s)."
+            exit 1
+          }
+          echo "Digests for:$seen"
 
       # One tag, the exact version. A rolling tag (`latest`, `stable`, `1.4`)
       # would move under whatever pins it, which is the thing BACKEND-25 set out
@@ -538,7 +588,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history, so the step below can pick the tag the notes start
           # from out of the tag list.
