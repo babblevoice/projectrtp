@@ -76,8 +76,13 @@ jobs:
           sudo cmake --install .
           sudo ldconfig
 
+      # Pinned to a full commit, as the templates pin their actions, since a
+      # branch or tag can be moved: the head of the action's `1.100.0` branch.
+      # That commit installs 1.100.0 itself and takes no `toolchain` input.
+      # For a newer Rust, take the head of that version's branch, and change
+      # the comment with it.
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.100.0
+        uses: dtolnay/rust-toolchain@fb72c7dba8678c49f2203198a77b99871dcab9f6 # 1.100.0
         with:
           components: rustfmt, clippy
 
