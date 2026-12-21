@@ -173,7 +173,7 @@ jobs:
           exit 1
 
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # `pull_request_target` checks out main by default, whatever the PR's
           # base, so the PR's own code has to be asked for by name. The merge
