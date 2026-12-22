@@ -162,6 +162,8 @@ This project contains all the functionality to use it as a local resource or as 
 
 Each active node connects to the main server to offer its services to the main server. The main server then opens RTP channels (WebRTC or normal RTP) on any available. The protocol used can be viewed in the files in /lib.
 
+A node answers every open and every close, and the server matches each answer to its channel by the request's `id`. An open is answered with the channel (`action: "open"`) or an error. A close is answered with the channel's close event (`action: "close"`), or with `{ id, uuid, action: "close", error }` when the node doesn't hold that channel. On the server, `channel.close()` resolves with the close event, which also reaches the channel's callback, and rejects, with no close event, when the node answers with an error, when the connection to the node closes first, or when its timeout passes. If an open times out and the node opens the channel later, the server closes it again, and the caller, told the open failed, hears nothing from it.
+
 ### Server example
 
 A server would typically run application logic before then opening media ports.
