@@ -53,6 +53,9 @@ pub struct Player {
     /// output rate (8 kHz) — stored separately so the ratio is a single
     /// integer division rather than a Reader lookup on the hot path.
     source_sr: u32,
+    /// Whether any sample has been read since the play last came round to
+    /// repeat itself. See `repeats_silence`.
+    heard_since_repeat: bool,
 }
 
 /// One chunk of decoded audio (interleaved if multi-channel).
@@ -75,6 +78,7 @@ impl Player {
             paused: false,
             remaining_samples: None,
             source_sr: 8000,
+            heard_since_repeat: false,
         }
     }
 
@@ -141,6 +145,7 @@ impl Player {
                 self.advance().await;
                 continue;
             }
+            self.heard_since_repeat = true;
             if let Some(rem) = self.remaining_samples.as_mut() {
                 *rem = rem.saturating_sub(read.len() as u64);
             }
@@ -219,6 +224,10 @@ impl Player {
         };
 
         if !file_done {
+            // A file that loops for ever is all that plays from now on.
+            if cur.max_loops == Some(0) && self.repeats_silence() {
+                self.finished = true;
+            }
             // Re-open same file for next iteration.
             self.reader = None;
             return;
@@ -234,12 +243,29 @@ impl Player {
                 Some(0) => false, // infinite
                 Some(n) => self.overall_loop >= n,
             };
-            if done {
+            if done || self.repeats_silence() {
                 self.finished = true;
             } else {
                 self.index = 0;
             }
         }
+    }
+
+    /// Called where the play is about to repeat what it has just played: the
+    /// whole list wraps round, or a file that loops for ever comes round
+    /// again. Returns true if no sample has been read since the last such
+    /// point, and clears the flag for the next one.
+    ///
+    /// RTP-42: a repeat plays the same files with the same trims, so if they
+    /// gave no samples (an empty wav, or a trim with nothing in it) they
+    /// never will. `read()` would go round for ever without returning and
+    /// freeze the channel's tick, so the play ends instead, as it does when
+    /// a file cannot be opened. A per-file loop with a count is part of the
+    /// pass, so it is never a repeat point on its own.
+    fn repeats_silence(&mut self) -> bool {
+        let silent = !self.heard_since_repeat;
+        self.heard_since_repeat = false;
+        silent
     }
 }
 
@@ -247,6 +273,7 @@ impl Player {
 mod tests {
     use super::*;
     use crate::soundfile::WavWriter;
+    use std::path::Path;
 
     async fn make_wav(name: &str, samples: &[i16]) -> PathBuf {
         let p = std::env::temp_dir().join(name);
@@ -372,5 +399,180 @@ mod tests {
         assert!(frame.samples[100..].iter().all(|&s| s == 22));
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);
+    }
+
+    // ---- RTP-42: a looping play that yields no audio must end, not spin ----
+
+    /// A wav with a header and no samples, as babble-rtp writes when it
+    /// cannot fetch a prompt.
+    async fn make_empty_wav(name: &str) -> PathBuf {
+        let p = make_wav(name, &[]).await;
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), 44, "header only");
+        let r = WavReader::open(&p).await.expect("a valid header");
+        assert_eq!(r.header().subchunksize, 0);
+        p
+    }
+
+    fn entry(path: &Path, max_loops: Option<u32>) -> SoundSoupFileSpec {
+        SoundSoupFileSpec {
+            path: path.to_path_buf(),
+            start_ms: None,
+            stop_ms: None,
+            max_loops,
+        }
+    }
+
+    fn trimmed(
+        path: &Path,
+        start_ms: u64,
+        stop_ms: Option<u64>,
+        max_loops: Option<u32>,
+    ) -> SoundSoupFileSpec {
+        SoundSoupFileSpec {
+            start_ms: Some(start_ms),
+            stop_ms,
+            ..entry(path, max_loops)
+        }
+    }
+
+    fn soup(files: Vec<SoundSoupFileSpec>, overall_loops: Option<u32>) -> SoundSoupSpec {
+        SoundSoupSpec {
+            files,
+            overall_loops,
+            interrupt: false,
+        }
+    }
+
+    /// Read 20 ms frames until the soup ends or `limit` samples are out. The
+    /// timeout makes a spinning `read()` fail the test instead of hanging it.
+    async fn drain(pl: &mut Player, limit: usize) -> Vec<i16> {
+        let mut out = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while out.len() < limit {
+                let frame = pl.read(160.min(limit - out.len())).await;
+                out.extend(frame.samples);
+                if frame.end_of_soup {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("Player::read never returned: it is spinning (RTP-42)");
+        out
+    }
+
+    async fn assert_ends_without_audio(spec: SoundSoupSpec) {
+        let mut pl = Player::new(spec);
+        let out = drain(&mut pl, usize::MAX).await;
+        assert!(out.is_empty());
+        assert!(pl.is_finished());
+    }
+
+    #[tokio::test]
+    async fn looping_soup_of_empty_files_ends() {
+        // The production case: hold music whose every file came back empty.
+        let p = make_empty_wav("player_rtp42_soup.wav").await;
+        let files = (0..4).map(|_| entry(&p, None)).collect();
+        assert_ends_without_audio(soup(files, Some(0))).await;
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn empty_file_looping_forever_ends() {
+        let p = make_empty_wav("player_rtp42_file.wav").await;
+        assert_ends_without_audio(soup(vec![entry(&p, Some(0))], None)).await;
+        assert_ends_without_audio(soup(vec![entry(&p, Some(0))], Some(0))).await;
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn empty_trim_looping_forever_ends() {
+        // stop <= start leaves nothing to read: `remaining_samples` is
+        // Some(0) and the file advances without reading.
+        let p = make_wav("player_rtp42_trim.wav", &[5i16; 800]).await; // 100 ms
+        for stop in [50, 40] {
+            // The file loops for ever, then the soup does.
+            let file = trimmed(&p, 50, Some(stop), Some(0));
+            assert_ends_without_audio(soup(vec![file], None)).await;
+            let file = trimmed(&p, 50, Some(stop), None);
+            assert_ends_without_audio(soup(vec![file], Some(0))).await;
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn start_past_end_looping_forever_ends() {
+        let p = make_wav("player_rtp42_start.wav", &[5i16; 800]).await; // 100 ms
+        for stop in [None, Some(500)] {
+            // The file loops for ever, then the soup does.
+            let file = trimmed(&p, 200, stop, Some(0));
+            assert_ends_without_audio(soup(vec![file], None)).await;
+            let file = trimmed(&p, 200, stop, None);
+            assert_ends_without_audio(soup(vec![file], Some(0))).await;
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[tokio::test]
+    async fn audio_then_empty_file_looping_forever_plays_the_audio_then_ends() {
+        let real = make_wav("player_rtp42_then_real.wav", &[7i16; 100]).await;
+        let empty = make_empty_wav("player_rtp42_then_empty.wav").await;
+        for overall in [None, Some(0)] {
+            let files = vec![entry(&real, None), entry(&empty, Some(0))];
+            let mut pl = Player::new(soup(files, overall));
+            let out = drain(&mut pl, usize::MAX).await;
+            assert_eq!(out, vec![7i16; 100]);
+            assert!(pl.is_finished());
+        }
+        let _ = std::fs::remove_file(&real);
+        let _ = std::fs::remove_file(&empty);
+    }
+
+    #[tokio::test]
+    async fn looping_soup_with_an_empty_file_keeps_playing() {
+        let real = make_wav("player_rtp42_mix_real.wav", &[7i16; 100]).await;
+        let empty = make_empty_wav("player_rtp42_mix_empty.wav").await;
+        for files in [
+            vec![entry(&empty, None), entry(&real, None)],
+            vec![entry(&real, None), entry(&empty, None)],
+            // A finite per-file loop is part of the pass, so all 100 empty
+            // iterations go by before the real file, every pass.
+            vec![entry(&empty, Some(100)), entry(&real, None)],
+        ] {
+            let mut pl = Player::new(soup(files, Some(0)));
+            let out = drain(&mut pl, 1000).await;
+            assert_eq!(out, vec![7i16; 1000], "ten passes, all audio");
+            assert!(!pl.is_finished());
+        }
+        let _ = std::fs::remove_file(&real);
+        let _ = std::fs::remove_file(&empty);
+    }
+
+    #[tokio::test]
+    async fn empty_file_with_finite_loops_reaches_the_next_file() {
+        let real = make_wav("player_rtp42_finite_real.wav", &[7i16; 100]).await;
+        let empty = make_empty_wav("player_rtp42_finite_empty.wav").await;
+        let files = vec![entry(&empty, Some(3)), entry(&real, None)];
+        let mut pl = Player::new(soup(files, None));
+        assert_eq!(drain(&mut pl, usize::MAX).await, vec![7i16; 100]);
+        assert!(pl.is_finished());
+        let _ = std::fs::remove_file(&real);
+        let _ = std::fs::remove_file(&empty);
+    }
+
+    #[tokio::test]
+    async fn file_looping_forever_with_audio_keeps_playing() {
+        let p = make_wav("player_rtp42_forever.wav", &[7i16; 800]).await; // 100 ms
+        for spec in [
+            entry(&p, Some(0)),
+            // 10..20 ms is 80 samples a pass.
+            trimmed(&p, 10, Some(20), Some(0)),
+        ] {
+            let mut pl = Player::new(soup(vec![spec], None));
+            let out = drain(&mut pl, 2000).await;
+            assert_eq!(out, vec![7i16; 2000]);
+            assert!(!pl.is_finished());
+        }
+        let _ = std::fs::remove_file(&p);
     }
 }
