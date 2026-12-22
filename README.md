@@ -162,6 +162,10 @@ This project contains all the functionality to use it as a local resource or as 
 
 Each active node connects to the main server to offer its services to the main server. The main server then opens RTP channels (WebRTC or normal RTP) on any available. The protocol used can be viewed in the files in /lib.
 
+A node answers every open and every close, and the server matches each answer to its channel by the request's `id`. An open is answered with the channel (`action: "open"`) or an error. A close is answered with the channel's close event (`action: "close"`), or with `{ id, uuid, action: "close", error }` when the node doesn't hold that channel. On the server, `channel.close()` resolves with the close event, which also reaches the channel's callback, and rejects, with no close event, when the node answers with an error, when its timeout passes, or when the channel had already ended. If an open times out and the node opens the channel later, the server closes it again, and the caller, told the open failed, hears nothing from it.
+
+When the connection to a node drops, every channel open on it ends with a close event that the server makes itself, `{ id, uuid, action: "close", reason: "connection lost" }`, with no `stats`; it resolves a close that was waiting, and an open that was waiting is rejected. When the server opened the connection (`addnode`) that happens at once, since nothing reconnects it. When the node connected to the server (`listen`), the node reconnects by itself, so the server waits `reconnectgrace` (10 s) first: if the same node comes back in that time its channels carry on, and a close asked for meanwhile is sent again. A node closes the channels opened on a server connection that drops, rather than leaving them to their idle timeout. The server turns on TCP keepalive after 60 s idle on each connection, so a quiet connection is not forgotten by a load balancer or NAT on the way.
+
 ### Server example
 
 A server would typically run application logic before then opening media ports.

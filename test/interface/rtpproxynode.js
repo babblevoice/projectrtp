@@ -10,6 +10,7 @@ const mockserver = require( "../mock/mockproxyserver" )
 const prtp = require( "../../index" ).projectrtp
 const message = require( "../../lib/message" )
 const node = require( "../../lib/node" ).interface
+const rtpnode = require( "../../lib/node" ).rtpnode
 
 describe( "rtpproxy node", function() {
 
@@ -262,6 +263,132 @@ describe( "rtpproxy node", function() {
 
     const ournode = await prtp.proxy.connect( mock.port )
     await done
+  } )
+
+  it( "answer a close for a channel the node doesn't hold, with or without a uuid", async function() {
+
+    /* The node used to say nothing to these, so the server waited out its
+      whole close timeout for an answer (RTP-36). The server matches a reply
+      by the request's id, so even a close with no uuid can be answered. */
+    const ourstate = message.newstate()
+    const mock = new mockserver()
+    await mock.listen()
+
+    const answers = []
+    let completed
+    const done = new Promise( ( r ) => completed = r )
+
+    mock.onnewconnection( ( sock ) => {
+      sock.on( "data", ( data ) => {
+        message.parsemessage( ourstate, data, ( msg ) => {
+          if( undefined === msg.id ) {
+            /* the node's first status message */
+            sock.write( message.createmessage( {
+              "id": "61",
+              "channel": "close",
+              "uuid": "7dfc35d9-eafe-4d8b-8880-c48f528ec1aa"
+            } ) )
+            sock.write( message.createmessage( {
+              "id": "62",
+              "channel": "close"
+            } ) )
+            return
+          }
+          answers.push( msg )
+          if( 2 === answers.length ) completed()
+        } )
+      } )
+    } )
+
+    const ournode = await prtp.proxy.connect( mock.port )
+    await Promise.race( [ done, new Promise( ( r ) => setTimeout( r, 1000 ) ) ] )
+    ournode.destroy()
+    await mock.close()
+
+    expect( answers ).to.have.lengthOf( 2 )
+    expect( answers[ 0 ] ).to.include( {
+      "id": "61",
+      "uuid": "7dfc35d9-eafe-4d8b-8880-c48f528ec1aa",
+      "action": "close"
+    } )
+    expect( answers[ 0 ] ).to.have.property( "error" ).that.is.a( "string" )
+    expect( answers[ 1 ] ).to.include( { "id": "62", "action": "close" } )
+    expect( answers[ 1 ] ).to.not.have.property( "uuid" )
+    expect( answers[ 1 ] ).to.have.property( "error" ).that.is.a( "string" )
+  } )
+
+  it( "answer an open the node can't make with the request's id", async function() {
+
+    /* The id is what the server matches a reply to its channel by: without
+      it the server never hears that the open failed (RTP-36). */
+    const ourstate = message.newstate()
+    const mock = new mockserver()
+    await mock.listen()
+
+    let answer
+    let completed
+    const done = new Promise( ( r ) => completed = r )
+
+    mock.onnewconnection( ( sock ) => {
+      sock.on( "data", ( data ) => {
+        message.parsemessage( ourstate, data, ( msg ) => {
+          if( undefined === msg.id && undefined === msg.error ) {
+            sock.write( message.createmessage( { "id": "71", "channel": "open" } ) )
+            return
+          }
+          answer = msg
+          completed()
+        } )
+      } )
+    } )
+
+    /* a node whose addon has no ports left */
+    const fullprtp = {
+      "stats": () => ( {} ),
+      "openchannel": async () => { throw new Error( "no available rtp ports in pool" ) }
+    }
+    const ournode = new rtpnode( fullprtp )
+    await ournode.connect( "127.0.0.1", mock.port )
+    await Promise.race( [ done, new Promise( ( r ) => setTimeout( r, 1000 ) ) ] )
+    ournode.destroy()
+    await mock.close()
+
+    expect( answer ).to.include( { "id": "71", "error": "open failed: no available rtp ports in pool" } )
+  } )
+
+  it( "close the channels of a server connection that drops", async function() {
+
+    /* A server connects to a listening node, and nothing makes that
+      connection again once it has gone: the server ends its channels, and
+      nothing can close them. They used to stay open, holding their ports,
+      until their idle timeout (RTP-36). */
+    const ourport = 45334
+    const ournode = await prtp.node.listen( "127.0.0.1", ourport )
+
+    const sock = require( "net" ).createConnection( ourport, "127.0.0.1" )
+    await new Promise( ( r ) => sock.on( "connect", r ) )
+    const ourstate = message.newstate()
+    const opened = new Promise( ( r ) => sock.on( "data", ( data ) => {
+      message.parsemessage( ourstate, data, ( msg ) => { if( "open" === msg.action ) r( msg ) } )
+    } ) )
+    sock.write( message.createmessage( { "id": "81", "channel": "open" } ) )
+    const open = await Promise.race( [ opened, new Promise( ( r ) => setTimeout( r, 1000 ) ) ] )
+    expect( open, "the node opens the channel" ).to.be.an( "object" )
+    expect( ournode.getchannel( open.uuid ) ).to.be.an( "object" )
+
+    sock.destroy()
+    let closed = false
+    for( let i = 0; 50 > i && !closed; i++ ) {
+      await new Promise( ( r ) => setTimeout( r, 20 ) )
+      closed = undefined === ournode.getchannel( open.uuid )
+    }
+
+    /* don't leave it open for the specs after this one */
+    if( !closed ) ournode.getchannel( open.uuid ).close()
+    await new Promise( ( r ) => setTimeout( r, 50 ) )
+    ournode.destroy()
+
+    expect( closed ).to.be.true
   } )
 
   it( "echo channel", async function() {
