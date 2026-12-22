@@ -519,7 +519,12 @@ async fn run(
                         subs_out.pending_recorder = None;
                         subs_out.prebuffer.clear();
                         match mix
-                            .add(Box::new(Member::new(state_out, subs_out, events.clone())))
+                            .add(Box::new(Member::new(
+                                state_out,
+                                subs_out,
+                                events.clone(),
+                                self_cmd.clone(),
+                            )))
                             .await
                         {
                             Ok(()) => {

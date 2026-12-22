@@ -57,10 +57,22 @@ pub struct Member {
     /// (vs player or silence). N=2 relay only fires on inbound-driven frames
     /// — player frames don't relay in mix2 (matching C++).
     pub inbound_this_tick: bool,
+    /// The command queue of the channel's own actor. An idle member is
+    /// closed by asking its actor to close, so it goes through the one
+    /// close path every channel uses (see `close_idle_members`).
+    pub owner: mpsc::Sender<Command>,
+    /// Set once the actor has been asked to close for idle, so the request
+    /// goes once while the member waits a tick or two to be removed.
+    pub close_requested: bool,
 }
 
 impl Member {
-    pub fn new(state: Box<ChannelState>, subs: Subsystems, events: Arc<dyn EventSink>) -> Self {
+    pub fn new(
+        state: Box<ChannelState>,
+        subs: Subsystems,
+        events: Arc<dyn EventSink>,
+        owner: mpsc::Sender<Command>,
+    ) -> Self {
         Self {
             state,
             subs,
@@ -68,6 +80,8 @@ impl Member {
             frame: vec![0; MIX_FRAME_SAMPLES],
             frame_present: false,
             inbound_this_tick: false,
+            owner,
+            close_requested: false,
         }
     }
 }
@@ -778,15 +792,6 @@ impl Member {
             self.state.tick_count >= HARD_TIMEOUT_NO_RECV
         }
     }
-
-    /// Emit a Close event with the current stats snapshot. Called when
-    /// the channel is being removed from the mix (idle or externally).
-    fn emit_close_event(&self, reason: &str) {
-        self.events.post(Event::Close {
-            reason: reason.into(),
-            stats: super::actor::build_channel_stats(&self.state),
-        });
-    }
 }
 
 // ---- Mix-group orchestrator ----
@@ -827,7 +832,7 @@ async fn mix_tick(members: &mut HashMap<ChannelId, Box<Member>>) {
     }
 
     run_post_mix_phase(members, n_alive).await;
-    close_idle_members(members).await;
+    close_idle_members(members);
 }
 
 /// Per-member inbound work — delegates to `Member::process_inbound` for
@@ -1002,19 +1007,33 @@ fn broadcast_dtmf_to_peer_relays(
     }
 }
 
-/// Remove idle members from the mix and emit each one's Close event.
-async fn close_idle_members(members: &mut HashMap<ChannelId, Box<Member>>) {
-    let idle_ids: Vec<ChannelId> = members
-        .iter()
-        .filter(|(_, m)| m.is_idle())
-        .map(|(&id, _)| id)
-        .collect();
-    for id in idle_ids {
-        if let Some(mut m) = members.remove(&id) {
-            // RTCP BYE (Tier 2) before the member (and its sockets) drop.
-            super::rtcp_tx::send_bye(&mut m.state).await;
-            m.emit_close_event("idle");
+/// Ask each idle member's actor to close it, with reason `idle`.
+///
+/// The actor takes the member back out of the mix and closes it the way it
+/// closes any channel: recorders finished with `finished.channelclosed` (so
+/// the control server learns the recording exists), player ended, receive
+/// loop cancelled, relay left, RTCP BYE sent, channel unregistered, then the
+/// `close` event with its stats. The mixer used to drop an idle member itself
+/// with only the `close` event, which lost all of that (RTP-37).
+fn close_idle_members(members: &mut HashMap<ChannelId, Box<Member>>) {
+    let mut gone = Vec::new();
+    for (&id, m) in members.iter_mut() {
+        if m.close_requested || !m.is_idle() {
+            continue;
         }
+        match m.owner.try_send(Command::Close {
+            reason: "idle".into(),
+        }) {
+            Ok(()) => m.close_requested = true,
+            // The actor's queue is full: ask again on the next tick.
+            Err(mpsc::error::TrySendError::Full(_)) => {}
+            // The actor has already closed, and posted its own close event.
+            // Nothing will come to remove this member, so stop mixing it.
+            Err(mpsc::error::TrySendError::Closed(_)) => gone.push(id),
+        }
+    }
+    for id in gone {
+        members.remove(&id);
     }
 }
 
@@ -1468,5 +1487,104 @@ async fn apply_forwarded(m: &mut Member, cmd: Command) {
             }
         }
         Command::EnterMix { .. } | Command::LeaveMix { .. } | Command::Close { .. } => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::commands::Direction;
+    use super::super::tick::IDLE_TICK_LIMIT;
+    use super::*;
+    use tokio::net::UdpSocket;
+
+    struct NullSink;
+    impl EventSink for NullSink {
+        fn post(&self, _ev: Event) {}
+    }
+
+    async fn member(id: ChannelId, owner: mpsc::Sender<Command>, idle: bool) -> Box<Member> {
+        let rtp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let rtp_addr = rtp_sock.local_addr().unwrap();
+        let rtcp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut state = ChannelState::new(id, rtp_addr, rtp_sock, rtcp_sock, 1);
+        state.direction = Direction {
+            send: true,
+            recv: true,
+        };
+        state.remote_confirmed = true;
+        if idle {
+            state.ticks_without_rtp = IDLE_TICK_LIMIT;
+        }
+        Box::new(Member::new(
+            Box::new(state),
+            Subsystems::default(),
+            Arc::new(NullSink),
+            owner,
+        ))
+    }
+
+    /// The mixer doesn't drop an idle member itself: it asks the member's
+    /// actor, once, to close it, and keeps mixing it until the actor takes
+    /// it out and closes it the way it closes any channel (RTP-37).
+    #[tokio::test]
+    async fn idle_member_asks_its_actor_to_close_once() {
+        let (idletx, mut idlerx) = mpsc::channel(4);
+        let (livetx, mut liverx) = mpsc::channel(4);
+        let mut members: HashMap<ChannelId, Box<Member>> = HashMap::new();
+        members.insert(1, member(1, idletx, true).await);
+        members.insert(2, member(2, livetx, false).await);
+
+        close_idle_members(&mut members);
+        close_idle_members(&mut members);
+
+        match idlerx.try_recv() {
+            Ok(Command::Close { reason }) => assert_eq!(reason, "idle"),
+            _ => panic!("the idle member's actor was not asked to close"),
+        }
+        assert!(idlerx.try_recv().is_err(), "asked to close more than once");
+        assert!(
+            liverx.try_recv().is_err(),
+            "a live member was asked to close"
+        );
+        assert!(
+            members.contains_key(&1),
+            "the mixer dropped the idle member"
+        );
+        assert!(members.contains_key(&2));
+    }
+
+    /// A full actor queue is asked again on the next tick. A closed one
+    /// (the actor already gone) stops the member being mixed.
+    #[tokio::test]
+    async fn idle_member_retries_a_full_queue_and_leaves_a_closed_one() {
+        let (fulltx, mut fullrx) = mpsc::channel(1);
+        fulltx
+            .try_send(Command::Close {
+                reason: "filler".into(),
+            })
+            .unwrap();
+        let (closedtx, closedrx) = mpsc::channel(1);
+        drop(closedrx);
+        let mut members: HashMap<ChannelId, Box<Member>> = HashMap::new();
+        members.insert(1, member(1, fulltx, true).await);
+        members.insert(2, member(2, closedtx, true).await);
+
+        close_idle_members(&mut members);
+        assert!(
+            !members[&1].close_requested,
+            "a full queue counted as asked"
+        );
+        assert!(
+            !members.contains_key(&2),
+            "a closed actor's member still mixed"
+        );
+
+        let _ = fullrx.try_recv();
+        close_idle_members(&mut members);
+        match fullrx.try_recv() {
+            Ok(Command::Close { reason }) => assert_eq!(reason, "idle"),
+            _ => panic!("a full queue was not asked again"),
+        }
+        assert!(members[&1].close_requested);
     }
 }

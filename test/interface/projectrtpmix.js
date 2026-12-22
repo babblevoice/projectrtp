@@ -184,6 +184,87 @@ describe( "channel mix", function() {
 
   } )
 
+  /* RTP-37: a mixed leg whose far end stops sending is closed as idle by
+     the mixer 20 s later. It has to close the way any other channel does:
+     its recording finished (with the file size) before the close, so the
+     control server knows the recording exists, and the channel taken out of
+     the open count as it closes, not when the node stops. The mixer
+     used to drop the leg with only a close event: no finished event, and the
+     channel stayed counted as open. */
+  it( "a mixed leg closed as idle finishes its recording first (RTP-37)", async function() {
+
+    this.timeout( 30000 )
+    this.slow( 25000 )
+
+    const recfile = "/tmp/rtp37-idleleg.wav"
+
+    const endpointa = dgram.createSocket( "udp4" )
+    const endpointb = dgram.createSocket( "udp4" )
+
+    endpointa.on( "message", function() {} )
+    endpointb.on( "message", function() {} )
+
+    endpointa.bind()
+    await new Promise( ( r ) => { endpointa.on( "listening", function() { r() } ) } )
+    endpointb.bind()
+    await new Promise( ( r ) => { endpointb.on( "listening", function() { r() } ) } )
+
+    const eventsa = []
+    let aclosed, bclosed, bclosereason
+    const closeda = new Promise( ( r ) => { aclosed = r } )
+    const closedb = new Promise( ( r ) => { bclosed = r } )
+
+    const channela = await projectrtp.openchannel( { "remote": { "address": "127.0.0.1", "port": endpointa.address().port, "codec": 0 } }, function( d ) {
+      eventsa.push( d )
+      if( "close" === d.action ) aclosed()
+    } )
+
+    const channelb = await projectrtp.openchannel( { "remote": { "address": "127.0.0.1", "port": endpointb.address().port, "codec": 0 } }, function( d ) {
+      if( "close" === d.action ) {
+        bclosereason = d.reason
+        bclosed()
+      }
+    } )
+
+    expect( channela.mix( channelb ) ).to.be.true
+    expect( channela.record( { "file": recfile } ) ).to.be.true
+
+    /* one second of audio from a, then a goes quiet while b keeps talking,
+       as when a caller's network drops mid-call and the agent stays on */
+    for( let i = 0;  50 > i; i ++ ) {
+      sendpk( i, i, channela.local.port, endpointa )
+    }
+    let bsn = 0
+    const btalking = setInterval( () => { sendpk( bsn++, 0, channelb.local.port, endpointb ) }, 20 )
+
+    await closeda
+    clearInterval( btalking )
+    expect( bclosereason, "b closed before a" ).to.be.undefined
+
+    const closeev = eventsa.find( ( e ) => "close" === e.action )
+    expect( closeev.reason ).to.equal( "idle" )
+
+    const finishedev = eventsa.find( ( e ) => "record" === e.action && 0 === e.event.indexOf( "finished" ) )
+    expect( finishedev, "no record finished event before the idle close" ).to.not.be.undefined
+    expect( finishedev.event ).to.equal( "finished.channelclosed" )
+    expect( finishedev.file ).to.equal( recfile )
+    expect( finishedev.filesize ).to.be.greaterThan( 44 )
+    expect( eventsa.indexOf( finishedev ) ).to.be.below( eventsa.indexOf( closeev ) )
+
+    /* a is unregistered before its close is posted, so only b is open now */
+    expect( projectrtp.stats().channel.current, "the idle leg is still counted as open" ).to.equal( 1 )
+
+    channelb.close()
+    await closedb
+    expect( bclosereason ).to.equal( "requested" )
+    expect( projectrtp.stats().channel.current ).to.equal( 0 )
+    endpointa.close()
+    endpointb.close()
+
+    await fs.unlink( recfile )
+
+  } )
+
   it( "basic mix 2 channels with start 2 packets wrong payload type", async function() {
 
     this.timeout( 3000 )
