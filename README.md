@@ -261,6 +261,26 @@ Measurements are in uS (hence the us in the naming convention). In the example a
 
 If there are multiple channels being mixed they will all receive the same tick time as they are mixed in the same tick and this represents the total time for all channels.
 
+### Media source
+
+A channel takes media from one address at a time, its source, and sends its own media there (symmetric RTP).
+
+- The first datagram that is RTP, RTCP, STUN or DTLS names the source.
+- A datagram from the address `remote()` gave (address and port) takes the source at once, and so does a signed ICE nomination (STUN with USE-CANDIDATE under a valid MESSAGE-INTEGRITY) the first time it is seen.
+- Any other address takes it only once the source has sent nothing for 5 s: a NAT rebind. A far end whose address changes mid-call without a re-INVITE loses up to 5 s of audio each way.
+- `remote()` starts over: the channel sends to the address given until the next datagram names the source.
+
+Everything from any other address is dropped: not counted, played, forwarded or sent to. STUN is still answered from any address, as ICE needs. A move away from another address is logged on stderr with the old and new address, and the close event's stats say where media came from:
+
+- `in.source`: `{ address, port }`, the source media was last taken from (absent if nothing arrived)
+- `in.sourcechanges`: times the source moved to another address
+- `in.foreign`: datagrams dropped because they came from another address
+- `in.rtcpforeign`: RTCP datagrams dropped on the P+1 port because they came from another IP
+
+RTCP on the separate P+1 port (no rtcp-mux) is taken only from the source's IP, from any port: behind a NAT the far end's RTCP socket gets a mapping of its own, so its port is not the source's port + 1. Before media names the source, it is taken from the IP `remote()` gave (or the source's before a later `remote()`), and from nobody else. It never moves the source, and it feeds only the RTCP figures in the stats. Under rtcp-mux, RTCP arrives on the RTP port and follows the rules above.
+
+Secure (DTLS-SRTP) relay legs keep their own rule: only an authenticated packet moves them.
+
 ### Play
 
 Play a sound 'soup'. This is a list of files to play, potentially including start and stop times of the file to play. ProjectRTP Supports wav files. An example soup:

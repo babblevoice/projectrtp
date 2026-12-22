@@ -164,7 +164,7 @@ pub fn transaction_id(pk: &[u8]) -> [u8; 12] {
 /// §7.1.2) *inside* the part MESSAGE-INTEGRITY covers? An attribute after
 /// MESSAGE-INTEGRITY is unauthenticated (RFC 5389 §15.4: ignored, bar
 /// FINGERPRINT), so one appended to a captured signed ping must not count.
-/// Integrity itself is the caller's job (`handle_checked(.., true)`); a
+/// Integrity itself is the caller's job (`respond`); a
 /// message without MESSAGE-INTEGRITY returns false here.
 pub fn nominates(pk: &[u8]) -> bool {
     let total = STUN_HEADER_LEN + message_length(pk) as usize;
@@ -271,7 +271,7 @@ fn create_binding_response(
 
 /// Handle an inbound packet. Returns the number of bytes written to `response`
 /// (0 if no response should be sent or validation failed). Test-only: the
-/// recv loop calls `handle_checked`, which says whether integrity is required.
+/// recv loop calls `respond`, which says whether integrity is required.
 #[cfg(test)]
 pub fn handle(
     pk: &mut [u8],
@@ -289,7 +289,8 @@ pub fn handle(
 /// MESSAGE-INTEGRITY at all) is otherwise accepted, which is fine for
 /// answering but means a response is NOT proof the sender knows the ICE
 /// password. Callers that act on the sender's address (latching a secure
-/// leg's remote) must pass `true`.
+/// leg's remote) must pass `true`. Test-only: the recv loop calls `respond`.
+#[cfg(test)]
 pub fn handle_checked(
     pk: &mut [u8],
     response: &mut [u8],
@@ -298,25 +299,48 @@ pub fn handle_checked(
     remote_key: &[u8],
     require_integrity: bool,
 ) -> usize {
+    respond(
+        pk,
+        response,
+        endpoint,
+        local_key,
+        remote_key,
+        require_integrity,
+    )
+    .0
+}
+
+/// `handle_checked`, also saying whether the request carried a
+/// MESSAGE-INTEGRITY that verified: an answered request that was *signed*
+/// is from someone who holds the ICE password.
+pub fn respond(
+    pk: &mut [u8],
+    response: &mut [u8],
+    endpoint: SocketAddr,
+    local_key: &[u8],
+    remote_key: &[u8],
+    require_integrity: bool,
+) -> (usize, bool) {
     if !is_stun(pk) {
-        return 0;
+        return (0, false);
     }
     if message_method(pk) != 0x01 {
-        return 0;
+        return (0, false);
     }
 
     if message_class(pk) == 0 {
         // Binding Request
-        match walk_attributes(pk, remote_key) {
-            Some(true) => {}
-            Some(false) if !require_integrity => {}
-            _ => return 0,
-        }
-        create_binding_response(pk, response, endpoint, local_key)
+        let signed = match walk_attributes(pk, remote_key) {
+            Some(true) => true,
+            Some(false) if !require_integrity => false,
+            _ => return (0, false),
+        };
+        let n = create_binding_response(pk, response, endpoint, local_key);
+        (n, signed && n > 0)
     } else {
         // Binding Success response from peer — validate but don't reply.
         let _ = walk_attributes(pk, local_key);
-        0
+        (0, false)
     }
 }
 

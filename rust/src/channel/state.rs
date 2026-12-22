@@ -15,6 +15,7 @@ use super::dtls_session::SrtpKeyingMaterial;
 use super::jitter::JitterBuffer;
 use super::rtcp_stats::{RemoteReport, RxStats, DEFAULT_CLOCK_RATE};
 use super::rtp::RtpPacket;
+use super::source::SourceLatch;
 
 /// Close bookkeeping. Set once, observed on task exit.
 #[derive(Debug, Clone, Default)]
@@ -27,6 +28,9 @@ pub struct ChannelState {
     pub id: ChannelId,
     pub local_addr: SocketAddr,
     pub remote_addr: Arc<PLMutex<Option<SocketAddr>>>,
+    /// Which address media is taken from (see source.rs). The recv loop
+    /// moves `remote_addr` with it; `remote()` starts it over.
+    pub source: Arc<PLMutex<SourceLatch>>,
     pub remote: Option<RemoteConfig>,
     pub direction: Direction,
 
@@ -120,6 +124,7 @@ impl ChannelState {
             id,
             local_addr,
             remote_addr: Arc::new(PLMutex::new(None)),
+            source: Arc::new(PLMutex::new(SourceLatch::default())),
             remote: None,
             direction: Direction::default(),
             rtp_sock: Arc::new(rtp_sock),
@@ -175,7 +180,18 @@ impl ChannelState {
         *self.remote_addr.lock()
     }
 
+    #[cfg(test)]
     pub fn set_remote_addr(&self, addr: SocketAddr) {
+        *self.remote_addr.lock() = Some(addr);
+    }
+
+    /// `remote()`: send to `addr` from now on, and learn the media source
+    /// afresh from the next datagram (see source.rs). The source's lock is
+    /// taken first, as the recv loop takes it, so a datagram can't move
+    /// `remote_addr` between the two.
+    pub fn signal_remote(&self, addr: SocketAddr) {
+        let mut source = self.source.lock();
+        source.signal(addr);
         *self.remote_addr.lock() = Some(addr);
     }
 

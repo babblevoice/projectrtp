@@ -25,6 +25,7 @@ use super::relay_limits::{InboundGuard, Verdict};
 use super::rtcp_loop;
 use super::rtcp_stats::{RemoteReport, RxStats};
 use super::rtp::{self, RtpPacket};
+use super::source::{Admit, Claim, SourceLatch};
 use crate::stun;
 use webrtc_srtp::protection_profile::ProtectionProfile;
 
@@ -321,6 +322,11 @@ pub struct RecvLoopConfig {
     pub cancel: CancellationToken,
     /// `Some` for relay-mode (video) channels — see channel/relay.rs.
     pub relay: Option<RelayRecv>,
+    /// Which address media is taken from (see source.rs). Shared with the
+    /// actor, whose `remote()` starts it over.
+    pub source: Arc<PLMutex<SourceLatch>>,
+    /// Names the channel in log lines.
+    pub label: String,
 }
 
 pub fn spawn(cfg: RecvLoopConfig) -> tokio::task::JoinHandle<()> {
@@ -362,18 +368,24 @@ async fn handle_packet(
 ) {
     // Symmetric RTP: send back to wherever the far end sends from. On a
     // secure relay leg only an *authenticated* packet may move the address
-    // (see `latch`) — the latch calls below; everything else latches here,
-    // unchanged. A relay leg not yet given a remote is guarded too: whether
-    // it is secure is not known until `remote()`, so it is held to the
-    // stricter rule (and takes no media at all — below). `configured` is
-    // read before `secure`: `remote()` settles them in the other order.
+    // (see `latch`) — the latch calls below. A relay leg not yet given a
+    // remote is guarded too: whether it is secure is not known until
+    // `remote()`, so it is held to the stricter rule (and takes no media at
+    // all — below). `configured` is read before `secure`: `remote()`
+    // settles them in the other order.
     let configured = cfg.relay.as_ref().is_none_or(|r| r.own.is_configured());
     let guarded = cfg
         .relay
         .as_ref()
         .is_some_and(|r| !configured || r.own.secure.load(Ordering::Relaxed));
-    if !guarded {
-        latch(cfg, peer);
+    let is_stun = stun::is_stun(pkt);
+    // Every other channel (audio, and clear relay legs) takes media from one
+    // source at a time (see source.rs): a datagram from any other address
+    // stops here, before it is counted, played, forwarded, fed to DTLS or
+    // folded into the RTCP figures. STUN is judged in its branch, once it is
+    // known whether it is a signed nomination.
+    if !guarded && !is_stun && !admit(cfg, peer, claim(pkt)) {
+        return;
     }
     if pkt.is_empty() {
         return;
@@ -381,9 +393,12 @@ async fn handle_packet(
     let first = pkt[0];
 
     // STUN — respond immediately.
-    if stun::is_stun(pkt) {
+    if is_stun {
         let icepwd = cfg.local_icepwd.lock().clone();
         if icepwd.is_empty() {
+            if !guarded {
+                admit(cfg, peer, Claim::Media);
+            }
             return;
         }
         let key = icepwd.as_bytes().to_vec();
@@ -392,7 +407,18 @@ async fn handle_packet(
         // On a secure relay leg a bare Binding Request (no MESSAGE-INTEGRITY)
         // is neither answered nor latched: answering is a free reflector and
         // latching would let anyone redirect the leg's media.
-        let n = stun::handle_checked(&mut req, &mut resp, peer, &key, &key, guarded);
+        let (n, signed) = stun::respond(&mut req, &mut resp, peer, &key, &key, guarded);
+        if !guarded {
+            // Answered whoever sent it - ICE checks every candidate pair,
+            // and a check from another address is not media - but only a
+            // signed nomination can move the source at once (source.rs).
+            let claim = if signed && stun::nominates(pkt) {
+                Claim::Nomination(stun::transaction_id(pkt))
+            } else {
+                Claim::Media
+            };
+            admit(cfg, peer, claim);
+        }
         if n > 0 {
             // On a guarded leg a response means MESSAGE-INTEGRITY verified —
             // authentic, but not necessarily fresh or nominated. Every such
@@ -633,11 +659,50 @@ fn rx_account(cfg: &RecvLoopConfig, pkt: &[u8]) {
 /// for a packet that authenticated (SRTP/SRTCP, or STUN with valid
 /// MESSAGE-INTEGRITY) or for DTLS before keys exist: forwarded media goes
 /// wherever this points, so latching from any datagram would let a single
-/// spoofed packet redirect a keyed leg's media to the spoofer. Plain RTP
-/// (and audio) legs keep latching from every packet — there is nothing to
-/// authenticate against.
+/// spoofed packet redirect a keyed leg's media to the spoofer. Every other
+/// channel goes through `admit` instead. The source is recorded for the
+/// close stats.
 fn latch(cfg: &RecvLoopConfig, peer: SocketAddr) {
+    let mut source = cfg.source.lock();
+    source.set(peer, Instant::now());
     *cfg.remote_addr.lock() = Some(peer);
+}
+
+/// Audio channels and clear relay legs: may a datagram from `peer` be taken
+/// (see source.rs)? One that makes `peer` the source points our outbound
+/// there, and a move away from another address is logged, old and new.
+/// Moves are rare by construction (at most one per `SOURCE_QUIET` that the
+/// control side or the ICE password does not vouch for), so the log can't
+/// be flooded from outside.
+fn admit(cfg: &RecvLoopConfig, peer: SocketAddr, claim: Claim) -> bool {
+    let (from, why) = {
+        let mut source = cfg.source.lock();
+        match source.admit(peer, claim, Instant::now()) {
+            Admit::Source => return true,
+            Admit::Foreign => return false,
+            Admit::Moved { from, why } => {
+                *cfg.remote_addr.lock() = Some(peer);
+                (from, why)
+            }
+        }
+    };
+    if let Some(from) = from {
+        eprintln!(
+            "projectrtp: channel {}: media source moved from {from} to {peer} ({why})",
+            cfg.label
+        );
+    }
+    true
+}
+
+/// What a non-STUN datagram may claim of the source: RTP and RTCP (first
+/// byte 128-191) and DTLS (20-63) may name it; anything else, which no far
+/// end sends (RFC 7983's demultiplexing ranges), may not.
+fn claim(pkt: &[u8]) -> Claim {
+    match pkt.first() {
+        Some(20..=63) | Some(128..=191) => Claim::Media,
+        _ => Claim::None,
+    }
 }
 
 /// Relay only: account one inbound muxed RTCP datagram. `keyed` — an SRTCP
@@ -780,6 +845,8 @@ mod tests {
                 key_rx,
                 cancel: CancellationToken::new(),
                 relay: Some(RelayRecv::new(own)),
+                source: Arc::new(PLMutex::new(SourceLatch::default())),
+                label: "test".into(),
             };
             Rig { cfg, peer, key_tx }
         }
@@ -1398,26 +1465,49 @@ mod tests {
             assert!(f.rtcp(1, 6));
         }
 
-        /// A plain (non-secure) relay leg keeps symmetric-RTP latching.
+        /// A plain (non-secure) relay leg latches like an audio channel
+        /// (source.rs): it used to move to every datagram's sender, so a
+        /// stranger got the group's video and fed its own into the group.
         #[tokio::test]
-        async fn clear_leg_latches_from_any_packet() {
-            let mut r = rig().await;
-            r.cfg
-                .relay
-                .as_ref()
-                .unwrap()
-                .own
-                .secure
-                .store(false, Ordering::Relaxed);
+        async fn clear_leg_takes_media_only_from_its_source() {
+            let r = rig().await;
+            let own = r.cfg.relay.as_ref().unwrap().own.clone();
+            own.secure.store(false, Ordering::Relaxed);
+            let (tx, mut rx) = mpsc::channel(8);
+            let peer = Arc::new(RelayShared::new(3, tx, false, 96));
+            assert!(relay::join(&own, &peer));
             let from: SocketAddr = "127.0.0.1:4242".parse().unwrap();
-            let (mut rtcp_ctx, mut rtp_ctx, mut gates) = (None, None, RelayGates::default());
-            let rtp = vec![0x80u8, 96, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0x55];
-            handle_packet(&r.cfg, &rtp, from, &mut rtcp_ctx, &mut rtp_ctx, &mut gates).await;
-            assert_eq!(*r.cfg.remote_addr.lock(), Some(from));
-            r.cfg.relay = None; // and an audio leg
             let other: SocketAddr = "127.0.0.1:4343".parse().unwrap();
-            handle_packet(&r.cfg, &rtp, other, &mut rtcp_ctx, &mut rtp_ctx, &mut gates).await;
-            assert_eq!(*r.cfg.remote_addr.lock(), Some(other));
+            let (mut rtcp_ctx, mut rtp_ctx, mut gates) = (None, None, RelayGates::default());
+            let rtp = |sn: u8| vec![0x80u8, 96, 0, sn, 0, 0, 0, 1, 0, 0, 0, 0x55];
+            handle_packet(
+                &r.cfg,
+                &rtp(1),
+                from,
+                &mut rtcp_ctx,
+                &mut rtp_ctx,
+                &mut gates,
+            )
+            .await;
+            assert_eq!(*r.cfg.remote_addr.lock(), Some(from));
+            assert!(rx.try_recv().is_ok(), "the source's RTP not forwarded");
+            handle_packet(
+                &r.cfg,
+                &rtp(2),
+                other,
+                &mut rtcp_ctx,
+                &mut rtp_ctx,
+                &mut gates,
+            )
+            .await;
+            assert_eq!(
+                *r.cfg.remote_addr.lock(),
+                Some(from),
+                "a stranger moved the leg"
+            );
+            assert!(rx.try_recv().is_err(), "a stranger's RTP was forwarded");
+            assert_eq!(own.snapshot().in_count, 1, "a stranger's RTP was counted");
+            assert_eq!(r.cfg.source.lock().foreign, 1);
         }
 
         /// The SSRC a relay leg's PLI names (`RxStats::remote_ssrc`) used to
@@ -1633,11 +1723,336 @@ mod tests {
             .await;
             assert_eq!(remote(), Some(real));
 
-            // remote() without dtls: a clear leg, as before
+            // remote() without dtls: a clear leg, which takes media from
+            // its source (source.rs) - here the address the signed check
+            // came from - and not from whoever else sends.
             own.set_configured();
             handle_packet(&r.cfg, &rtp, spoof, &mut rtcp_ctx, &mut rtp_ctx, &mut gates).await;
-            assert_eq!(remote(), Some(spoof));
+            assert_eq!(remote(), Some(real));
+            assert!(peer_rx.try_recv().is_err());
+            handle_packet(&r.cfg, &rtp, real, &mut rtcp_ctx, &mut rtp_ctx, &mut gates).await;
             assert!(peer_rx.try_recv().is_ok());
+        }
+    }
+
+    /// RTP-38: an audio channel takes media from one source at a time
+    /// (source.rs). Driven through `handle_packet` with the actor's own
+    /// `ChannelState`, so `remote()` is the real one.
+    mod audio_source {
+        use super::super::*;
+        use crate::channel::actor::build_channel_stats;
+        use crate::channel::source::SOURCE_QUIET;
+        use crate::channel::state::ChannelState;
+
+        struct Audio {
+            state: ChannelState,
+            cfg: RecvLoopConfig,
+            dtls_rx: mpsc::Receiver<Vec<u8>>,
+        }
+
+        async fn audio() -> Audio {
+            let rtp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let rtcp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let local = rtp.local_addr().unwrap();
+            let state = ChannelState::new(1, local, rtp, rtcp, 0x66);
+            *state.local_icepwd.lock() = "icepwd-secret".into();
+            let (dtls_tx, dtls_rx) = mpsc::channel(16);
+            *state.dtls_inbound_tx.lock() = Some(dtls_tx);
+            let (_, key_rx) = watch::channel(None);
+            let cfg = RecvLoopConfig {
+                sock: state.rtp_sock.clone(),
+                jitter: state.jitter.clone(),
+                remote_addr: state.remote_addr.clone(),
+                in_count: state.in_count.clone(),
+                rx_stats: state.rx_stats.clone(),
+                remote_report: state.remote_report.clone(),
+                local_ssrc: state.ssrc,
+                local_icepwd: state.local_icepwd.clone(),
+                dtls_tx: state.dtls_inbound_tx.clone(),
+                key_rx,
+                cancel: CancellationToken::new(),
+                relay: None,
+                source: state.source.clone(),
+                label: "test".into(),
+            };
+            Audio {
+                state,
+                cfg,
+                dtls_rx,
+            }
+        }
+
+        impl Audio {
+            async fn from(&self, peer: SocketAddr, pkt: &[u8]) {
+                let (mut rtcp_ctx, mut rtp_ctx, mut gates) = (None, None, RelayGates::default());
+                handle_packet(
+                    &self.cfg,
+                    pkt,
+                    peer,
+                    &mut rtcp_ctx,
+                    &mut rtp_ctx,
+                    &mut gates,
+                )
+                .await;
+            }
+            fn remote(&self) -> Option<SocketAddr> {
+                *self.cfg.remote_addr.lock()
+            }
+            fn in_count(&self) -> u64 {
+                self.cfg.in_count.load(Ordering::Relaxed)
+            }
+            /// The SSRCs of everything in the jitter buffer, in play order.
+            fn played(&self) -> Vec<u32> {
+                let mut jb = self.cfg.jitter.lock();
+                let mut ssrcs = Vec::new();
+                for _ in 0..64 {
+                    if let Some(pk) = jb.pop() {
+                        ssrcs.push(rtp::ssrc(pk.as_slice()));
+                    }
+                }
+                ssrcs
+            }
+        }
+
+        /// PCMU (or `pt`) packet `sn` under `ssrc`.
+        fn rtp(sn: u16, ssrc: u32, pt: u8) -> Vec<u8> {
+            let mut p = vec![0x80u8, pt, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            p[2..4].copy_from_slice(&sn.to_be_bytes());
+            p[4..8].copy_from_slice(&(sn as u32 * 160).to_be_bytes());
+            p[8..12].copy_from_slice(&ssrc.to_be_bytes());
+            p.extend_from_slice(&[0xD5; 160]);
+            p
+        }
+
+        fn at(port: u16) -> SocketAddr {
+            SocketAddr::from(([127, 0, 0, 1], port))
+        }
+
+        const SDP: u16 = 4000;
+        const FAR: u16 = 5000;
+        const SPOOF: u16 = 6666;
+
+        /// Two senders to one channel's port, interleaved: only the first is
+        /// counted, played, accounted and sent to. On main the second took
+        /// the outbound with every packet and was played as well.
+        #[tokio::test]
+        async fn two_senders_only_the_source_is_played_and_sent_to() {
+            let a = audio().await;
+            // The far end is behind a NAT: its source is not its SDP address.
+            a.state.signal_remote(at(SDP));
+            for sn in 0..20u16 {
+                a.from(at(FAR), &rtp(sn, 0x55, 0)).await;
+                a.from(at(SPOOF), &rtp(sn, 0x77, 0)).await;
+                assert_eq!(a.remote(), Some(at(FAR)), "outbound moved to the stranger");
+            }
+            assert_eq!(a.in_count(), 20, "the stranger's packets were counted");
+            assert_eq!(a.cfg.rx_stats.lock().remote_ssrc, Some(0x55));
+            let played = a.played();
+            assert_eq!(played.len(), 20);
+            assert!(played.iter().all(|&s| s == 0x55), "the stranger was played");
+
+            let stats = build_channel_stats(&a.state).source;
+            assert_eq!(stats.addr, Some(at(FAR)));
+            assert_eq!((stats.foreign, stats.changes), (20, 0));
+        }
+
+        /// RFC 2833 digits, muxed RTCP and DTLS from a stranger are dropped
+        /// with the rest: no injected digits, no forged reception reports,
+        /// no handshake messages.
+        #[tokio::test]
+        async fn a_stranger_s_dtmf_rtcp_and_dtls_are_dropped() {
+            let mut a = audio().await;
+            a.from(at(FAR), &rtp(1, 0x55, 0)).await;
+            // RR about our stream (SSRC 0x66), DTMF, a DTLS record.
+            let mut rr = vec![0x81u8, 201, 0, 7, 0, 0, 0, 0x77, 0, 0, 0, 0x66];
+            rr.extend_from_slice(&[0x40, 0, 0, 3, 0, 0, 0x12, 0x34, 0, 0, 0, 9]);
+            rr.extend_from_slice(&[0u8; 8]);
+            let dtls = [22u8, 0xfe, 0xfd, 0, 0];
+            a.from(at(SPOOF), &rtp(2, 0x55, 101)).await;
+            a.from(at(SPOOF), &rr).await;
+            a.from(at(SPOOF), &dtls).await;
+            assert_eq!(a.in_count(), 1);
+            assert!(
+                !a.cfg.remote_report.lock().valid,
+                "a stranger's RR was folded"
+            );
+            assert!(
+                a.dtls_rx.try_recv().is_err(),
+                "a stranger's DTLS reached the handshake"
+            );
+            assert_eq!(a.played(), vec![0x55]);
+            // The same from the source are taken.
+            a.from(at(FAR), &rr).await;
+            a.from(at(FAR), &dtls).await;
+            assert!(a.cfg.remote_report.lock().valid);
+            assert!(a.dtls_rx.try_recv().is_ok());
+            assert_eq!(a.remote(), Some(at(FAR)));
+        }
+
+        /// A NAT rebind: the old source stops and the new one is followed,
+        /// but only once the old one has been quiet for `SOURCE_QUIET`. A
+        /// second sender while it is live is ignored.
+        #[tokio::test]
+        async fn a_rebind_is_followed_after_the_quiet_period() {
+            let a = audio().await;
+            a.state.signal_remote(at(SDP));
+            let rebound = at(FAR + 2);
+            a.from(at(FAR), &rtp(1, 0x55, 0)).await;
+            a.from(rebound, &rtp(2, 0x55, 0)).await;
+            assert_eq!(
+                a.remote(),
+                Some(at(FAR)),
+                "followed during the quiet period"
+            );
+            assert_eq!(a.in_count(), 1);
+
+            a.cfg.source.lock().backdate(SOURCE_QUIET);
+            a.from(rebound, &rtp(3, 0x55, 0)).await;
+            assert_eq!(a.remote(), Some(rebound), "rebind not followed");
+            assert_eq!(a.in_count(), 2);
+            // ...and the old address is now the stranger.
+            a.from(at(FAR), &rtp(4, 0x55, 0)).await;
+            assert_eq!(a.remote(), Some(rebound));
+            assert_eq!(a.in_count(), 2);
+            let stats = build_channel_stats(&a.state).source;
+            assert_eq!(stats.addr, Some(rebound));
+            assert_eq!((stats.foreign, stats.changes), (2, 1));
+        }
+
+        /// `remote()` from the control side still re-points the channel at
+        /// once, and the source is learned again: the new SDP address takes
+        /// it even while the old source keeps sending, and a far end behind
+        /// a NAT is learned from its first packet.
+        #[tokio::test]
+        async fn remote_re_points_the_channel() {
+            let a = audio().await;
+            a.from(at(FAR), &rtp(1, 0x55, 0)).await;
+            assert_eq!(a.remote(), Some(at(FAR)));
+
+            // Re-INVITE to a carrier that sends from its SDP address.
+            let moved = at(7000);
+            a.state.signal_remote(moved);
+            assert_eq!(a.remote(), Some(moved), "remote() did not re-point");
+            a.from(at(FAR), &rtp(2, 0x55, 0)).await; // in flight
+            a.from(moved, &rtp(3, 0x99, 0)).await;
+            a.from(at(FAR), &rtp(4, 0x55, 0)).await;
+            assert_eq!(a.remote(), Some(moved));
+            assert_eq!(a.in_count(), 3);
+
+            // Re-INVITE to a phone behind a NAT, the old source quiet.
+            a.state.signal_remote(at(8000));
+            assert_eq!(a.remote(), Some(at(8000)));
+            a.from(at(8100), &rtp(5, 0xAA, 0)).await;
+            assert_eq!(a.remote(), Some(at(8100)));
+            let stats = build_channel_stats(&a.state).source;
+            assert_eq!(stats.addr, Some(at(8100)));
+            assert_eq!(stats.changes, 2);
+        }
+
+        /// A channel opened without a remote learns its source from the
+        /// first media (early media before the 183), and `remote()` then
+        /// starts over without losing it.
+        #[tokio::test]
+        async fn remote_set_after_media_started() {
+            let a = audio().await;
+            a.from(at(FAR), &rtp(1, 0x55, 0)).await;
+            a.from(at(SPOOF), &rtp(2, 0x77, 0)).await;
+            assert_eq!(a.remote(), Some(at(FAR)));
+            a.state.signal_remote(at(SDP));
+            a.from(at(FAR), &rtp(3, 0x55, 0)).await;
+            a.from(at(SPOOF), &rtp(4, 0x77, 0)).await;
+            assert_eq!(a.remote(), Some(at(FAR)));
+            assert_eq!(a.in_count(), 2);
+            assert_eq!(build_channel_stats(&a.state).source.changes, 0);
+        }
+
+        /// A port scanner's junk can't become the source, so it can't hold
+        /// the far end off for `SOURCE_QUIET` at the start of a call.
+        #[tokio::test]
+        async fn junk_does_not_name_the_source() {
+            let a = audio().await;
+            a.state.signal_remote(at(SDP));
+            a.from(at(SPOOF), &[0x45u8; 40]).await;
+            a.from(at(SPOOF), &[]).await;
+            assert_eq!(a.remote(), Some(at(SDP)));
+            a.from(at(FAR), &rtp(1, 0x55, 0)).await;
+            assert_eq!(a.remote(), Some(at(FAR)));
+            assert_eq!(a.in_count(), 1);
+        }
+
+        /// STUN request signed with our ICE password, `nominate` adding
+        /// USE-CANDIDATE inside the signed part.
+        fn stun(txid: u8, nominate: bool, signed: bool) -> Vec<u8> {
+            use hmac::{Hmac, Mac};
+            let mut pk = vec![0u8; 20];
+            pk[1] = 0x01;
+            pk[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+            pk[8..20].copy_from_slice(&[txid; 12]);
+            if !signed {
+                return pk;
+            }
+            if nominate {
+                pk.extend_from_slice(&[0x00, 0x25, 0, 0]);
+            }
+            let mi = pk.len();
+            pk.extend_from_slice(&[0x00, 0x08, 0, 20]);
+            let len = (mi - 20 + 24) as u16;
+            pk[2..4].copy_from_slice(&len.to_be_bytes());
+            let mut mac = <Hmac<sha1::Sha1> as Mac>::new_from_slice(b"icepwd-secret").unwrap();
+            mac.update(&pk[..mi]);
+            pk.extend_from_slice(&mac.finalize().into_bytes());
+            pk
+        }
+
+        async fn answered(sock: &UdpSocket) -> bool {
+            let mut buf = [0u8; 256];
+            tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                sock.recv_from(&mut buf),
+            )
+            .await
+            .is_ok()
+        }
+
+        /// ICE on an audio channel (WebRTC): every check is answered, from
+        /// any address, but a check is not media and moves nothing. The
+        /// browser's signed nomination moves the source at once, even off a
+        /// pair it checked first; a replay of it from elsewhere does not.
+        #[tokio::test]
+        async fn ice_checks_are_answered_and_only_a_fresh_nomination_moves() {
+            let a = audio().await;
+            let host = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let relayed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let spoof = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let addr = |s: &UdpSocket| s.local_addr().unwrap();
+
+            a.from(addr(&host), &stun(1, false, true)).await;
+            assert!(answered(&host).await);
+            assert_eq!(a.remote(), Some(addr(&host)));
+            // A check on another pair, and a bare request: answered, no move.
+            a.from(addr(&relayed), &stun(2, false, true)).await;
+            assert!(answered(&relayed).await);
+            a.from(addr(&spoof), &stun(3, false, false)).await;
+            assert!(answered(&spoof).await);
+            assert_eq!(a.remote(), Some(addr(&host)));
+
+            // The browser nominates the relayed pair.
+            let nomination = stun(4, true, true);
+            a.from(addr(&relayed), &nomination).await;
+            assert!(answered(&relayed).await);
+            assert_eq!(a.remote(), Some(addr(&relayed)));
+            // Replayed from elsewhere, and a forged nomination.
+            a.from(addr(&spoof), &nomination).await;
+            assert!(answered(&spoof).await);
+            let mut forged = stun(5, true, true);
+            let last = forged.len() - 1;
+            forged[last] ^= 1;
+            a.from(addr(&spoof), &forged).await;
+            assert_eq!(
+                a.remote(),
+                Some(addr(&relayed)),
+                "replay or forgery moved the source"
+            );
         }
     }
 

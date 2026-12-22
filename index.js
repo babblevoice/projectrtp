@@ -141,7 +141,14 @@ class proxy {
  * @property {string} action - "close"
  * @property {string} reason - the reason the channel was closed
  * @property {object} tick - statistics related to the channels interval timer
- * @property {object} in - in traffic statistics
+ * @property {object} in - in traffic statistics. A channel takes media from one address at a time,
+ *   its source, and sends to it (see README, Media source). Datagrams from any other address are
+ *   dropped: not counted, played, forwarded or sent to.
+ * @property {object} [in.source] - { address, port } the source media was last taken from; absent if
+ *   nothing arrived
+ * @property {number} in.sourcechanges - times the source moved to another address (each logged, old and new)
+ * @property {number} in.foreign - datagrams from any other address, dropped
+ * @property {number} in.rtcpforeign - RTCP datagrams on the P+1 port from any IP but the source's, dropped
  * @property {object} out - out traffic statistics
  */
 

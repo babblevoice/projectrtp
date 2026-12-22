@@ -818,6 +818,14 @@ fn set_relay_counters(
     Ok(())
 }
 
+/// `{ address, port }`, the shape `remote` takes.
+fn socket_addr_object(env: &Env, addr: SocketAddr) -> Result<Object> {
+    let mut o = env.create_object()?;
+    o.set_named_property("address", env.create_string(&addr.ip().to_string())?)?;
+    o.set_named_property("port", env.create_uint32(addr.port() as u32)?)?;
+    Ok(o)
+}
+
 /// A relay leg's effective abuse limits as the `relaylimits` object of
 /// livestats() and close stats — the shape `openchannel` takes, with `burst`
 /// resolved (0 = unlimited throughout).
@@ -1371,6 +1379,23 @@ pub fn open_channel(env: Env, params: Object, callback: JsFunction) -> Result<Ch
                     in_o.set_named_property("skip", env.create_int64(stats.in_skip as i64)?)?;
                     in_o.set_named_property("mos", env.create_double(stats.mos())?)?;
                     let mut out_o = env.create_object()?;
+                    // Where media came from (see source.rs): the source at
+                    // close, how often it moved, and what was refused.
+                    if let Some(src) = stats.source.addr {
+                        in_o.set_named_property("source", socket_addr_object(&env, src)?)?;
+                    }
+                    in_o.set_named_property(
+                        "sourcechanges",
+                        env.create_int64(stats.source.changes as i64)?,
+                    )?;
+                    in_o.set_named_property(
+                        "foreign",
+                        env.create_int64(stats.source.foreign as i64)?,
+                    )?;
+                    in_o.set_named_property(
+                        "rtcpforeign",
+                        env.create_int64(stats.source.rtcp_foreign as i64)?,
+                    )?;
                     out_o.set_named_property("count", env.create_int64(stats.out_count as i64)?)?;
                     // Matches the C++ close-stats shape used by lib/node.js + the
                     // proxy tests that assert `msg.stats.{in,out,tick}` exist.
@@ -1522,6 +1547,9 @@ pub fn open_channel(env: Env, params: Object, callback: JsFunction) -> Result<Ch
             port_reservation,
             local_icepwd: local_icepwd.clone(),
             relay: relay_spawn,
+            label: params
+                .get_named_property::<String>("uuid")
+                .unwrap_or_default(),
         },
         rtp_sock,
         rtcp_sock,
