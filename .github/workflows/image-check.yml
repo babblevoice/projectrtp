@@ -171,7 +171,7 @@ jobs:
           exit 1
 
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7
         with:
           # The PR as it would land on its base, which is what pr-checks.yml
           # checks out too. `pull_request_target` would otherwise check out the
@@ -198,17 +198,18 @@ jobs:
       # flag replaces the default, and an empty one brings it back: this is
       # BuildKit's own default.
       #
-      # Third-party actions are pinned to a full commit, since a tag can be moved
-      # and a moved one would run in the build. The version is in the comment; bump
-      # both together. The buildkit image is pinned by digest for the same reason.
+      # Actions are pinned to their major version (`@v4`), so each run takes the
+      # latest release of it. The buildkit image is pinned by digest, since a tag
+      # can be moved and a moved one would run in the build: bump its version and
+      # digest together.
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        uses: docker/setup-buildx-action@v4
         with:
           driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
           buildkitd-flags: --oci-worker-gc=true
 
       - name: Build without pushing
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        uses: docker/build-push-action@v7
         with:
           # `.` is the checkout above. Left out, the action builds from the
           # event's git ref, which under `pull_request_target` is main — so a fork
