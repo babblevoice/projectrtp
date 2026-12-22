@@ -39,7 +39,7 @@ function sendpk( sn, sendtime, dstport, server, data = undefined, pt = 0, ssrc =
       subheader,
       payload ] )
 
-    server.send( rtppacket, dstport, "localhost" )
+    server.send( rtppacket, dstport, "127.0.0.1" )
   }, sendtime * 17 )
 }
 
@@ -54,7 +54,7 @@ async function createclient() {
   return client
 }
 
-module.exports = async ( mstimeout ) => {
+module.exports = async ( mstimeout, run ) => {
 
   const acodec = utils.randcodec()
 
@@ -64,18 +64,17 @@ module.exports = async ( mstimeout ) => {
   const clienta = await createclient()
   const clientb = await createclient()
 
-  const channela = await projectrtp.openchannel( { "remote": { "address": "localhost", "port": clienta.address().port, "codec": acodec } }, async ( d ) => {
+  const channela = await projectrtp.openchannel( { "remote": { "address": "127.0.0.1", "port": clienta.address().port, "codec": acodec } }, async ( d ) => {
     if( "close" === d.action ) {
-      utils.logclosechannel( `Playback with record for ${mstimeout} mS completed with reason '${d.reason}'`, d, mstimeout )
+      utils.logclosechannel( `Playback with record for ${mstimeout} mS completed with reason '${d.reason}'`, d, run )
       await fs.promises.unlink( recording ).catch( () => {} )
     }
   } )
 
-  const channelb = await projectrtp.openchannel( { "remote": { "address": "localhost", "port": clientb.address().port, "codec": acodec } }, async ( d ) => {
+  const channelb = await projectrtp.openchannel( { "remote": { "address": "127.0.0.1", "port": clientb.address().port, "codec": acodec } }, async ( d ) => {
     if( "close" === d.action ) {
-      utils.logclosechannel( `Playback with record for ${mstimeout} mS completed with reason '${d.reason}'`, d, mstimeout )
-      await fs.promises.unlink( recording ).catch( () => {} )
-    }recording
+      utils.logclosechannel( `Playback with record for ${mstimeout} mS completed with reason '${d.reason}'`, d, run )
+    }
   } )
 
   utils.lognewchannel()
@@ -102,5 +101,7 @@ module.exports = async ( mstimeout ) => {
   await utils.wait( mstimeout )
 
   clienta.close()
+  clientb.close()
   channela.close()
+  channelb.close()
 }

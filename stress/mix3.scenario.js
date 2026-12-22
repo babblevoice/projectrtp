@@ -7,7 +7,7 @@ const expect = require( "chai" ).expect
   client[i] (play something) ---> channel[i] ---> mix ---> channel[j] ---> client[j]
 */
 
-module.exports = async ( mstimeout ) => {
+module.exports = async ( mstimeout, run ) => {
 
   // Random number of channels between 3 and 6
   const max_channels = utils.between( 3, 6 )
@@ -22,18 +22,18 @@ module.exports = async ( mstimeout ) => {
   for ( let i = 0; i < max_channels; i++ ) {
     clients.push( await projectrtp.openchannel( {}, ( d ) => {
       if( "close" === d.action ) {
-        utils.logclosechannel( `Mix ${max_channels} (client) for ${mstimeout} mS completed with reason '${d.reason}'`, d, mstimeout )
+        utils.logclosechannel( `Mix ${max_channels} (client) for ${mstimeout} mS completed with reason '${d.reason}'`, d, run )
       }
     } ) )
 
-    channels.push( await projectrtp.openchannel( { "remote": { "address": "localhost", "port": clients[i].local.port, "codec": acodec } }, ( d ) => {
+    channels.push( await projectrtp.openchannel( { "remote": { "address": "127.0.0.1", "port": clients[i].local.port, "codec": acodec } }, ( d ) => {
       if( "close" === d.action ) {
-        utils.logclosechannel( `Mix ${max_channels} (channel) for ${mstimeout} mS completed with reason '${d.reason}'`, d, mstimeout )
+        utils.logclosechannel( `Mix ${max_channels} (channel) for ${mstimeout} mS completed with reason '${d.reason}'`, d, run )
       }
     } ) )
     utils.lognewchannel()
 
-    clients[i].remote = { "address": "localhost", "port": channels[i].local.port, "codec": acodec }
+    clients[i].remote( { "address": "127.0.0.1", "port": channels[i].local.port, "codec": acodec } )
     utils.lognewchannel()
 
   }

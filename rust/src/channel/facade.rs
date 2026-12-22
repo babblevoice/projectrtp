@@ -352,12 +352,13 @@ impl ChannelObject {
     /// map (see `relay::PtMap`). Synchronous so the test's
     /// `channel.remote(...)` sits on the same tick as `channel.echo()`.
     /// Returns true when the params were valid enough to enqueue a Remote
-    /// command (address + port parseable). DTLS tests assert the return
+    /// command (address + port present). DTLS tests assert the return
     /// value, so `false` for an invalid spec is how JS learns the call
-    /// was a no-op.
+    /// was a no-op. An address that is not an IP address throws instead
+    /// (see `remote_ip`), and changes nothing.
     #[napi]
-    pub fn remote(&self, params: Object) -> bool {
-        let addr = params.get_named_property::<String>("address").ok();
+    pub fn remote(&self, params: Object) -> Result<bool> {
+        let ip = remote_ip(&params)?;
         let port = params.get_named_property::<u32>("port").ok();
         let codec = params.get_named_property::<u32>("codec").ok().unwrap_or(0);
         let icepwd = params.get_named_property::<String>("icepwd").ok();
@@ -366,14 +367,11 @@ impl ChannelObject {
             .ok()
             .unwrap_or(false);
         let dtls = parse_remote_dtls(&params);
-        let Some(addr_s) = addr else {
-            return false;
+        let Some(ip) = ip else {
+            return Ok(false);
         };
         let Some(port_n) = port else {
-            return false;
-        };
-        let Ok(ip) = addr_s.parse::<IpAddr>() else {
-            return false;
+            return Ok(false);
         };
         let sa = SocketAddr::new(ip, port_n as u16);
         // Relay: keep the send task's view of the negotiated PTs and the
@@ -386,7 +384,8 @@ impl ChannelObject {
             r.set_configured();
         }
         let (ack, _) = tokio::sync::oneshot::channel();
-        self.handle
+        Ok(self
+            .handle
             .cmd
             .try_send(super::commands::Command::Remote {
                 cfg: super::commands::RemoteConfig {
@@ -400,7 +399,7 @@ impl ChannelObject {
                 },
                 ack,
             })
-            .is_ok()
+            .is_ok())
     }
 
     /// Start (or replace) a soundsoup playback on this channel. JS shape
@@ -1171,12 +1170,55 @@ fn parse_recorder(params: &Object) -> Option<super::recorder::RecorderConfig> {
     })
 }
 
-fn extract_remote_addr(params: &Object) -> Option<SocketAddr> {
-    let remote: Object = params.get_named_property::<Object>("remote").ok()?;
-    let address: String = remote.get_named_property::<String>("address").ok()?;
-    let port: u32 = remote.get_named_property::<u32>("port").ok()?;
-    let ip: IpAddr = address.parse().ok()?;
-    Some(SocketAddr::new(ip, port as u16))
+/// `openchannel`'s `remote.address` and `remote.port`, the address it sends
+/// to. `Ok(None)` when the remote, its address or its port is missing: the
+/// channel opens with no remote, and sends once `remote()` gives one or the
+/// far end's first packet latches it. An address that is not an IP address
+/// is an error, so the open fails (see `remote_ip`).
+fn extract_remote_addr(params: &Object) -> Result<Option<SocketAddr>> {
+    let Ok(remote) = params.get_named_property::<Object>("remote") else {
+        return Ok(None);
+    };
+    let Some(ip) = remote_ip(&remote)? else {
+        return Ok(None);
+    };
+    let Ok(port) = remote.get_named_property::<u32>("port") else {
+        return Ok(None);
+    };
+    Ok(Some(SocketAddr::new(ip, port as u16)))
+}
+
+/// A remote's `address`, which must be an IP address. `Ok(None)` when it is
+/// absent (undefined or null). Anything else is refused with an error the
+/// caller sees, and a line on stderr: a hostname is not resolved here, as a
+/// DNS lookup does not belong on the media path, and before this a channel
+/// given one opened with nowhere to send and said nothing (RTP-43). An IPv6
+/// address is taken, though the sockets are bound to IPv4 only
+/// (`bind_from_pool`), so nothing reaches it.
+fn remote_ip(remote: &Object) -> Result<Option<IpAddr>> {
+    let value = remote.get_named_property::<napi::JsUnknown>("address")?;
+    let parsed = match value.get_type()? {
+        napi::ValueType::Undefined | napi::ValueType::Null => return Ok(None),
+        napi::ValueType::String => {
+            parse_remote_ip(&remote.get_named_property::<String>("address")?)
+        }
+        _ => Err("remote address is not a string: it must be an IP address".to_string()),
+    };
+    parsed.map(Some).map_err(|reason| {
+        eprintln!("projectrtp: {reason}");
+        Error::new(Status::InvalidArg, reason)
+    })
+}
+
+/// The rule `remote_ip` applies to a string: an IPv4 or IPv6 address, as
+/// an SDP `c=` line holding an address gives it (no brackets, no port, no
+/// zone). Returns the reason it was refused otherwise.
+fn parse_remote_ip(address: &str) -> std::result::Result<IpAddr, String> {
+    address.parse::<IpAddr>().map_err(|_| {
+        format!(
+            "remote address {address:?} is not an IP address: a hostname must be resolved before it is given to projectrtp"
+        )
+    })
 }
 
 fn extract_remote_pt(params: &Object) -> u8 {
@@ -1320,7 +1362,7 @@ fn extract_remote_dtls(params: &Object) -> Option<super::commands::RemoteDtls> {
 
 #[cfg_attr(not(test), napi(js_name = "openchannel"))]
 pub fn open_channel(env: Env, params: Object, callback: JsFunction) -> Result<ChannelObject> {
-    let remote_addr = extract_remote_addr(&params);
+    let remote_addr = extract_remote_addr(&params)?;
     let remote_pt = extract_remote_pt(&params);
     // Relay mode (video): `openchannel({ relay: true, remote: {...} })`.
     let relay_mode = params
@@ -1611,4 +1653,53 @@ fn rand_icepwd() -> String {
         s.push(ALPHABET[(seed as usize) % ALPHABET.len()] as char);
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What an SDP `c=` line holding an address gives: taken as it is.
+    #[test]
+    fn remote_ip_takes_ipv4_and_ipv6() {
+        for (given, want) in [
+            ("127.0.0.1", IpAddr::from([127, 0, 0, 1])),
+            ("203.0.113.7", IpAddr::from([203, 0, 113, 7])),
+            ("::1", IpAddr::from(std::net::Ipv6Addr::LOCALHOST)),
+            (
+                "2001:db8::5",
+                "2001:db8::5".parse::<std::net::Ipv6Addr>().unwrap().into(),
+            ),
+            (
+                "::ffff:192.0.2.1",
+                "::ffff:192.0.2.1"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .into(),
+            ),
+        ] {
+            assert_eq!(parse_remote_ip(given), Ok(want), "{given}");
+        }
+    }
+
+    /// A hostname (RFC 4566 allows one in `c=`) is refused, not resolved,
+    /// and so is anything else that is not a bare address. Before RTP-43
+    /// each of these opened a channel that never sent, with no error.
+    #[test]
+    fn remote_ip_refuses_a_hostname_and_anything_not_an_address() {
+        for given in [
+            "localhost",
+            "pbx.example.com",
+            "",
+            " 127.0.0.1",
+            "127.0.0.1:5000",
+            "[::1]",
+            "fe80::1%eth0",
+            "1.2.3",
+        ] {
+            let err = parse_remote_ip(given).expect_err(given);
+            assert!(err.contains(&format!("{given:?}")), "{err}");
+            assert!(err.contains("not an IP address"), "{err}");
+        }
+    }
 }

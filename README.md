@@ -107,9 +107,12 @@ npm run rust:test          # or: cd rust && cargo test --lib
 Open and close channels at random times under load. Designed for concurrency and race condition testing — no pass/fail, but will crash or produce unexpected output on bad behaviour.
 
 ```bash
-docker run --rm projectrtp-test sh -c \
-  "cd /usr/src/projectrtp && npm run stress"
+docker run --rm -e STRESS_SECONDS=120 projectrtp-test node stress/index.js
 ```
+
+`STRESS_SECONDS` sets how long it runs (default 12 hours); no scenario runs past it. At the end, or on SIGINT or SIGTERM (Ctrl-C, `docker stop`), it closes every channel and prints a table of scores per scenario, then exits; a second signal exits at once. A channel's score is the packets it received over the packets a 20 mS stream would have sent it in the time it was open: about 1.00 when nothing is lost. Some scenarios score lower by design: echodualrecordpower plays its 2.7 s file once, and mix2 starts by sending 16 DTMF digits, about 4.5 s of telephone events in place of audio, so the far side of its mix receives about 225 fewer packets than it expects. Add `node` after the script to open the channels through a node, as a server does.
+
+The exit code is 1 if a scenario threw (an `expect` that failed), otherwise 0.
 
 ### Mic test tool
 
@@ -246,6 +249,14 @@ async function go() {
 listen()
 
 ```
+
+### The remote's address
+
+A channel's `remote.address`, given to `openchannel` or `channel.remote()`, must be an IP address, v4 or v6, as an SDP `c=` line holding an address gives it. A hostname (RFC 4566 allows one in `c=`) is refused, not resolved, as a DNS lookup does not belong on the media path: resolve it before calling. A refused open rejects and opens nothing; a refused `remote()` throws and leaves the channel's remote as it was. The error says `remote address "<what was given>" is not an IP address`, and the same line goes to stderr. On a server the check is made before anything is sent to a node, so it holds whatever version the node runs; a node that is sent one anyway answers with an error.
+
+A remote with no address (or no remote) opens a channel that sends nothing until `remote()` gives it one, or until the far end's first packet latches it.
+
+An IPv6 address is taken, but a channel's sockets are bound to IPv4 only (`0.0.0.0`), so nothing is sent to an IPv6 remote and nothing arrives from one.
 
 ## Stats
 
