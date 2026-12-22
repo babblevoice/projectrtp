@@ -769,6 +769,53 @@ describe( "rtpsound", function() {
     }
   } )
 
+  it( "looping soup of header-only wavs ends and the channel still closes (RTP-42)", async function() {
+
+    /*
+    babble-rtp plays a wav with a header and no samples when it cannot fetch
+    a prompt. Looping a soup of them used to spin the player inside one tick
+    for ever: the channel sent nothing and acted on no command, close
+    included. The play must end as completed, and close must still work.
+    */
+
+    this.timeout( 4000 )
+    this.slow( 1000 )
+
+    const emptywav = "/tmp/rtp42empty.wav"
+    await fs.promises.writeFile( emptywav, createwavheader( 0 ) )
+
+    /**
+     * @param { Promise< string > } p
+     * @returns { Promise< string > }
+     */
+    const within1s = ( p ) => Promise.race( [ p, new Promise( r => setTimeout( () => r( "timed out" ), 1000 ) ) ] )
+
+    let playended, closed
+    const playend = new Promise( r => playended = r )
+    const close = new Promise( r => closed = r )
+
+    const channel = await prtp.projectrtp.openchannel( { "remote": { "address": "127.0.0.1", "port": 20000, "codec": 0 } }, function( d ) {
+      if( "play" === d.action && "end" === d.event ) playended( d.reason )
+      if( "close" === d.action ) closed( "closed" )
+    } )
+
+    try {
+      expect( channel.play( { "loop": true, "files": [
+        { "wav": emptywav }, { "wav": emptywav }, { "wav": emptywav }, { "wav": emptywav }
+      ] } ) ).to.be.true
+
+      expect( await within1s( playend ) ).to.equal( "completed" )
+      channel.close()
+      expect( await within1s( close ) ).to.equal( "closed" )
+    } finally {
+      /* A spinning player stops only when its file goes, so free the
+         channel here whatever happened, or every later test fails too. */
+      await fs.promises.unlink( emptywav )
+      channel.close()
+      await close
+    }
+  } )
+
   after( async () => {
     await fs.promises.unlink( "/tmp/flat.wav" )
     await fs.promises.unlink( "/tmp/flat2.wav" )
