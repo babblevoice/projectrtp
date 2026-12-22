@@ -9,7 +9,7 @@ const utils = require( "./utils.js" )
   clienta (echo) ---> channela (play/record)
 */
 
-module.exports = async ( mstimeout ) => {
+module.exports = async ( mstimeout, run ) => {
 
   const acodec = utils.randcodec()
 
@@ -19,18 +19,18 @@ module.exports = async ( mstimeout ) => {
   const clienta = await projectrtp.openchannel( {}, ( d ) => {
     if( "close" === d.action ) {
       channela.close()
-      utils.logclosechannel( `Mix 2 (clienta) for ${mstimeout} mS completed with reason '${d.reason}'`, d, mstimeout )
+      utils.logclosechannel( `Mix 2 (clienta) for ${mstimeout} mS completed with reason '${d.reason}'`, d, run )
     }
   } )
   utils.lognewchannel()
 
-  const channela = await projectrtp.openchannel( { "remote": { "address": "localhost", "port": clienta.local.port, "codec": acodec } }, async ( d ) => {
+  const channela = await projectrtp.openchannel( { "remote": { "address": "127.0.0.1", "port": clienta.local.port, "codec": acodec } }, async ( d ) => {
     if( "close" === d.action ) {
-      utils.logclosechannel( `Playback with record for ${mstimeout} mS completed with reason '${d.reason}'`, d, mstimeout )
+      utils.logclosechannel( `Playback with record for ${mstimeout} mS completed with reason '${d.reason}'`, d, run )
       await fs.promises.unlink( recording ).catch( () => {} )
     }
   } )
-  clienta.remote( { "address": "localhost", "port": channela.local.port, "codec": acodec } )
+  clienta.remote( { "address": "127.0.0.1", "port": channela.local.port, "codec": acodec } )
   clienta.echo()
   utils.lognewchannel()
 

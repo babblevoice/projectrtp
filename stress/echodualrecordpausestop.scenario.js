@@ -8,7 +8,7 @@ const expect = require( "chai" ).expect
   clienta ---> channela ---> mix ---> channelb ---> clientb (and we echo back here)
 */
 
-module.exports = async ( mstimeout ) => {
+module.exports = async ( mstimeout, run ) => {
   const acodec = utils.randcodec()
 
   utils.log( `Starting echo with dual record for ${mstimeout} mS (pause stop)` )
@@ -19,20 +19,20 @@ module.exports = async ( mstimeout ) => {
   const clienta = await projectrtp.openchannel( {}, ( d ) => {
     if( "close" === d.action ) {
       channela.close()
-      utils.logclosechannel( `Mix 2 (clienta) for ${mstimeout} mS completed with reason '${d.reason}'`, d, mstimeout )
+      utils.logclosechannel( `Mix 2 (clienta) for ${mstimeout} mS completed with reason '${d.reason}'`, d, run )
     }
   } )
   utils.lognewchannel()
 
-  const channela = await projectrtp.openchannel( { "remote": { "address": "localhost", "port": clienta.local.port, "codec": acodec } }, async function( d ) {
+  const channela = await projectrtp.openchannel( { "remote": { "address": "127.0.0.1", "port": clienta.local.port, "codec": acodec } }, async function( d ) {
 
     if( "close" === d.action ) {
-      utils.logclosechannel( `Echo with record for ${mstimeout} mS completed with reason '${d.reason}' (pause stop)`, d, mstimeout )
+      utils.logclosechannel( `Echo with record for ${mstimeout} mS completed with reason '${d.reason}' (pause stop)`, d, run )
       await fs.promises.unlink( recording ).catch( () => {} )
       await fs.promises.unlink( secondrecording ).catch( () => {} )
     }
   } )
-  clienta.remote( { "address": "localhost", "port": channela.local.port, "codec": acodec } )
+  clienta.remote( { "address": "127.0.0.1", "port": channela.local.port, "codec": acodec } )
   expect( clienta.play( { "loop": true, "files": [ { "wav": "/tmp/ukringing.wav" } ] } ) ).to.be.true
   utils.lognewchannel()
 

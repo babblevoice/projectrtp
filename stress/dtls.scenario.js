@@ -6,7 +6,7 @@ const expect = require( "chai" ).expect
   clienta (play something) ---> channela (echo back)
 */
 
-module.exports = async ( mstimeout ) => {
+module.exports = async ( mstimeout, run ) => {
 
   utils.log( `Create 2 channels and send/echo for ${mstimeout} mS with dtls` )
 
@@ -15,13 +15,13 @@ module.exports = async ( mstimeout ) => {
   const clienta = await projectrtp.openchannel( {}, ( d ) => {
     if( "close" === d.action ) {
       channela.close()
-      utils.logclosechannel( `DTLS (clienta) for ${mstimeout} mS completed with reason '${d.reason}'`, d, mstimeout )
+      utils.logclosechannel( `DTLS (clienta) for ${mstimeout} mS completed with reason '${d.reason}'`, d, run )
     }
   } )
   utils.lognewchannel()
 
   const targeta = {
-    "address": "localhost",
+    "address": "127.0.0.1",
     "port": clienta.local.port,
     "codec": acodec,
     "dtls": {
@@ -34,12 +34,12 @@ module.exports = async ( mstimeout ) => {
 
   const channela = await projectrtp.openchannel( { "remote": targeta }, ( d ) => {
     if( "close" === d.action ) {
-      utils.logclosechannel( `DTLS (channela) for ${mstimeout} mS completed with reason '${d.reason}'`, d, mstimeout )
+      utils.logclosechannel( `DTLS (channela) for ${mstimeout} mS completed with reason '${d.reason}'`, d, run )
     }
   } )
 
   const targeta2 = {
-    "address": "localhost",
+    "address": "127.0.0.1",
     "port": channela.local.port,
     "codec": acodec,
     "dtls": {

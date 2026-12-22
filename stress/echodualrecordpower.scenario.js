@@ -7,7 +7,7 @@ const utils = require( "./utils.js" )
   clienta (play) ---> channela (echo/record)
 */
 
-module.exports = async ( mstimeout ) => {
+module.exports = async ( mstimeout, run ) => {
 
   const acodec = utils.randcodec()
 
@@ -19,19 +19,19 @@ module.exports = async ( mstimeout ) => {
   const clienta = await projectrtp.openchannel( {}, ( d ) => {
     if( "close" === d.action ) {
       channela.close()
-      utils.logclosechannel( `Mix 2 (clienta) for ${mstimeout} mS completed with reason '${d.reason}'`, d, mstimeout )
+      utils.logclosechannel( `Mix 2 (clienta) for ${mstimeout} mS completed with reason '${d.reason}'`, d, run )
     }
   } )
   utils.lognewchannel()
 
-  const channela = await projectrtp.openchannel( { "remote": { "address": "localhost", "port": clienta.local.port, "codec": 0 } }, async function( d ) {
+  const channela = await projectrtp.openchannel( { "remote": { "address": "127.0.0.1", "port": clienta.local.port, "codec": 0 } }, async function( d ) {
     if( "close" === d.action ) {
-      utils.logclosechannel( `Echo with record for ${mstimeout} mS completed with reason '${d.reason}' (power)`, d, mstimeout )
+      utils.logclosechannel( `Echo with record for ${mstimeout} mS completed with reason '${d.reason}' (power)`, d, run )
       await fs.promises.unlink( recording ).catch( () => {} )
       await fs.promises.unlink( powerrecording ).catch( () => {} )
     }
   } )
-  clienta.remote( { "address": "localhost", "port": channela.local.port, "codec": acodec } )
+  clienta.remote( { "address": "127.0.0.1", "port": channela.local.port, "codec": acodec } )
   utils.lognewchannel()
 
   clienta.play( { "files": [ { "wav": "/tmp/powerdetectprofile.wav" } ] } )
