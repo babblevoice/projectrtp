@@ -34,6 +34,7 @@ pub mod rtcp_loop;
 pub mod rtcp_stats;
 pub mod rtcp_tx;
 pub mod rtp;
+pub mod source;
 pub mod state;
 pub mod tick;
 pub mod video_dims;

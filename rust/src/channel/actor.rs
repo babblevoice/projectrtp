@@ -64,6 +64,9 @@ pub struct ChannelStats {
     pub in_dropped: u64,
     pub in_skip: u64,
     pub out_count: u64,
+    /// Where media came from (see source.rs). Boxed: inline it would push
+    /// `Event::Close` over clippy's large_enum_variant bound.
+    pub source: Box<super::source::SourceStats>,
     /// `None` until the channel has RTCP data (received RTP or a peer report).
     pub rtcp: Option<RtcpSummary>,
     /// Relay (video) legs only — the leg's full counter set, surfaced as the
@@ -148,6 +151,7 @@ pub fn build_channel_stats(state: &ChannelState) -> ChannelStats {
         in_dropped: state.in_dropped + state.jitter.lock().dropped + relay_dropped,
         in_skip,
         out_count: state.out_count + relay_out,
+        source: Box::new(state.source.lock().stats()),
         rtcp,
         relay,
     }
@@ -215,6 +219,9 @@ pub struct SpawnConfig {
     /// receiver half feeds this channel's send task; the shared face and the
     /// peer slot are also held by the facade's ChannelObject for `mix()`.
     pub relay: Option<RelaySpawn>,
+    /// Names the channel in log lines: the JS channel's uuid. Empty in
+    /// tests, which are named by `id`.
+    pub label: String,
 }
 
 /// Relay wiring handed from the facade into the spawn path.
@@ -280,6 +287,12 @@ pub fn spawn_with_sockets(
         relay: relay_spawn
             .as_ref()
             .map(|rs| super::recv_loop::RelayRecv::new(rs.shared.clone())),
+        source: state.source.clone(),
+        label: if cfg.label.is_empty() {
+            cfg.id.to_string()
+        } else {
+            cfg.label
+        },
     });
 
     // Relay-mode send task — owns the leg's outbound SRTP/SRTCP crypto and
@@ -809,7 +822,7 @@ async fn handle_command_local(
         }
 
         Command::Remote { cfg, ack } => {
-            state.set_remote_addr(cfg.addr);
+            state.signal_remote(cfg.addr);
             state.ticks_without_rtp = 0;
             state.remote_pt = cfg.payload_type;
             state.rtcpmux = cfg.rtcpmux;
@@ -1168,6 +1181,7 @@ mod tests {
             port_reservation: None,
             local_icepwd: String::new(),
             relay: None,
+            label: String::new(),
         })
         .await
         .unwrap();
@@ -1197,6 +1211,7 @@ mod tests {
             port_reservation: None,
             local_icepwd: String::new(),
             relay: None,
+            label: String::new(),
         })
         .await
         .unwrap();
@@ -1232,6 +1247,7 @@ mod tests {
             port_reservation: None,
             local_icepwd: String::new(),
             relay: None,
+            label: String::new(),
         })
         .await
         .unwrap();
@@ -1412,6 +1428,7 @@ mod tests {
             port_reservation: None,
             local_icepwd: String::new(),
             relay: None,
+            label: String::new(),
         })
         .await
         .unwrap();
@@ -1529,6 +1546,7 @@ mod tests {
             port_reservation: None,
             local_icepwd: String::new(),
             relay: None,
+            label: String::new(),
         })
         .await
         .unwrap();
