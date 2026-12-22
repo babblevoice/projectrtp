@@ -356,6 +356,41 @@ describe( "rtpproxy node", function() {
     expect( answer ).to.include( { "id": "71", "error": "open failed: no available rtp ports in pool" } )
   } )
 
+  it( "close the channels of a server connection that drops", async function() {
+
+    /* A server connects to a listening node, and nothing makes that
+      connection again once it has gone: the server ends its channels, and
+      nothing can close them. They used to stay open, holding their ports,
+      until their idle timeout (RTP-36). */
+    const ourport = 45334
+    const ournode = await prtp.node.listen( "127.0.0.1", ourport )
+
+    const sock = require( "net" ).createConnection( ourport, "127.0.0.1" )
+    await new Promise( ( r ) => sock.on( "connect", r ) )
+    const ourstate = message.newstate()
+    const opened = new Promise( ( r ) => sock.on( "data", ( data ) => {
+      message.parsemessage( ourstate, data, ( msg ) => { if( "open" === msg.action ) r( msg ) } )
+    } ) )
+    sock.write( message.createmessage( { "id": "81", "channel": "open" } ) )
+    const open = await Promise.race( [ opened, new Promise( ( r ) => setTimeout( r, 1000 ) ) ] )
+    expect( open, "the node opens the channel" ).to.be.an( "object" )
+    expect( ournode.getchannel( open.uuid ) ).to.be.an( "object" )
+
+    sock.destroy()
+    let closed = false
+    for( let i = 0; 50 > i && !closed; i++ ) {
+      await new Promise( ( r ) => setTimeout( r, 20 ) )
+      closed = undefined === ournode.getchannel( open.uuid )
+    }
+
+    /* don't leave it open for the specs after this one */
+    if( !closed ) ournode.getchannel( open.uuid ).close()
+    await new Promise( ( r ) => setTimeout( r, 50 ) )
+    ournode.destroy()
+
+    expect( closed ).to.be.true
+  } )
+
   it( "echo channel", async function() {
 
     let completed

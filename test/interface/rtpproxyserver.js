@@ -983,27 +983,66 @@ describe( "rtpproxy server", function() {
       expect( events ).to.be.empty
     } )
 
-    it( "close rejects when the connection closes before the node answers", async function() {
+    it( "a connection that drops mid-close ends the channel, and the close resolves", async function() {
 
-      /* Only a pending open used to be rejected when the connection closed, so
-        a pending close waited for its timeout (RTP-36). */
+      /* Only a pending open used to be settled when the connection closed, so
+        a pending close waited for its timeout (RTP-36). The node closes the
+        channels of a connection it loses, so the channel is closed: the
+        caller hears so as it would from the node, and the close resolves
+        with that. */
       const { n } = await listeningnode( {
         "onclose": ( msg, send, connections ) => connections.forEach( ( c ) => c.destroy() )
       } )
 
-      const chnl = await prtp.openchannel()
+      const events = []
+      const chnl = await prtp.openchannel( ( e ) => events.push( e ) )
       const started = Date.now()
-      const err = await rejection( chnl.close( { "timeout": 900 } ) )
+      const closed = await Promise.race( [
+        chnl.close( { "timeout": 900 } ).catch( ( e ) => e ),
+        new Promise( ( r ) => setTimeout( () => r( undefined ), 1000 ) )
+      ] )
 
-      /* and a close once the connection has gone can't be answered either */
+      /* and a close once the connection has gone can't be answered */
       const again = await rejection( chnl.close( { "timeout": 900 } ) )
       n.destroy()
 
-      expect( err ).to.be.an( "error" )
-      expect( err.message ).to.equal( "Connection closed whilst waiting for close" )
+      expect( closed ).to.include( { "action": "close", "reason": "connection lost", "uuid": openuuid } )
       expect( Date.now() - started ).to.be.below( 500 )
+      expect( events.map( ( e ) => e.action ) ).to.deep.equal( [ "close" ] )
+      expect( events[ 0 ] ).to.equal( closed )
       expect( again ).to.be.an( "error" )
       expect( again.message ).to.equal( "Connection closed" )
+    } )
+
+    it( "a connection that drops ends every channel on it with a close event", async function() {
+
+      /* A call's channels carried on, as far as the caller knew, after their
+        connection to the node had gone: nothing could reach them, and its
+        call never ended (RTP-36). */
+      let uuids = 0
+      const { n, connections } = await listeningnode( {
+        "onopen": ( msg, send ) => send( {
+          "action": "open",
+          "id": msg.id,
+          "uuid": "7dfc35d9-eafe-4d8b-8880-c48f528ec1d" + uuids++,
+          "local": { "port": 10002, "address": "192.168.0.141" }
+        } ),
+        "onclose": ( msg, send ) => send( { "action": "close", "id": msg.id, "uuid": msg.uuid } )
+      } )
+
+      const first = [], second = []
+      const chnl = await prtp.openchannel( ( e ) => first.push( e ) )
+      const chnl2 = await chnl.openchannel( ( e ) => second.push( e ) )
+      expect( chnl2.connection ).to.equal( chnl.connection )
+
+      connections.forEach( ( c ) => c.destroy() )
+      await new Promise( ( r ) => setTimeout( r, 200 ) )
+      n.destroy()
+
+      for( const [ events, c ] of [ [ first, chnl ], [ second, chnl2 ] ] ) {
+        expect( events ).to.have.lengthOf( 1 )
+        expect( events[ 0 ] ).to.include( { "action": "close", "reason": "connection lost", "id": c.id, "uuid": c.uuid } )
+      }
     } )
 
     it( "a second close while the first is on its way settles with it", async function() {
@@ -1098,6 +1137,125 @@ describe( "rtpproxy server", function() {
       expect( err ).to.be.an( "error" )
       expect( err.message ).to.equal( "open failed: no available rtp ports in pool" )
       expect( connectionclosed ).to.be.true
+    } )
+
+    /**
+     * We listen, and a mock node connects to us. It answers an open with
+     * openuuid and a close with a close, unless told otherwise.
+     * @param { mocknode } [ samenode ] - connect as this node again
+     * @param { object } [ handlers ]
+     * @param { function } [ handlers.onopen ] - ( msg, send )
+     * @returns { Promise< mocknode > }
+     */
+    async function connectingnode( samenode, { onopen } = {} ) {
+      const n = new mocknode()
+      if( samenode ) n.id = samenode.id
+      n.setmessagehandler( "open", onopen || ( ( msg, send ) => send( {
+        "action": "open",
+        "id": msg.id,
+        "uuid": openuuid,
+        "local": { "port": 10002, "address": "192.168.0.141" }
+      } ) ) )
+      n.setmessagehandler( "close", ( msg, send ) => send( { "action": "close", "id": msg.id, "uuid": msg.uuid } ) )
+      await n.connect( listenport )
+      return n
+    }
+
+    let listenport
+
+    /**
+     * @param { number } reconnectgrace
+     * @returns { Promise< object > } the server, listening for nodes
+     */
+    async function listenfornodes( reconnectgrace ) {
+      listenport = getnextport()
+      prtp.server.clearnodes()
+      const p = await prtp.proxy.listen( undefined, "127.0.0.1", listenport )
+      p.reconnectgrace = reconnectgrace
+      return p
+    }
+
+    it( "listen mode: a node that drops and doesn't come back has its channels ended", async function() {
+
+      /* A node connected to us whose connection dropped for good left our
+        channels on it open, as far as their callers knew, for good (RTP-36). */
+      const p = await listenfornodes( 200 )
+      const n = await connectingnode()
+
+      const events = []
+      const chnl = await prtp.openchannel( ( e ) => events.push( e ) )
+      n.connection.destroy()
+      await new Promise( ( r ) => setTimeout( r, 500 ) )
+      p.destroy()
+
+      expect( events ).to.have.lengthOf( 1 )
+      expect( events[ 0 ] ).to.include( { "action": "close", "reason": "connection lost", "uuid": chnl.uuid } )
+    } )
+
+    it( "listen mode: a node that drops and comes back keeps its channels", async function() {
+
+      /* A node connecting to us reconnects by itself, and its channels carry
+        on. A close sent while it was away goes again once it is back. */
+      const p = await listenfornodes( 2000 )
+      const n = await connectingnode()
+
+      const events = []
+      const chnl = await prtp.openchannel( ( e ) => events.push( e ) )
+      n.connection.destroy()
+      await new Promise( ( r ) => setTimeout( r, 50 ) )
+
+      const closing = chnl.close( { "timeout": 1000 } ).catch( ( e ) => e )
+      await new Promise( ( r ) => setTimeout( r, 50 ) )
+      const n2 = await connectingnode( n )
+      const closed = await closing
+      n2.destroy()
+      p.destroy()
+
+      expect( closed ).to.include( { "action": "close", "uuid": openuuid } )
+      expect( closed ).to.not.have.property( "reason" )
+      expect( events.map( ( e ) => e.action ) ).to.deep.equal( [ "close" ] )
+    } )
+
+    it( "listen mode: a node that comes back before we hear it went keeps its channels", async function() {
+
+      /* A node may connect again before we see its old connection close. The
+        new connection was kept under a made-up name, our channels stayed on
+        the old one, and they were ended when it closed (RTP-36). */
+      const p = await listenfornodes( 200 )
+      const n = await connectingnode()
+
+      const events = []
+      const chnl = await prtp.openchannel( ( e ) => events.push( e ) )
+      const n2 = await connectingnode( n )
+      await new Promise( ( r ) => setTimeout( r, 50 ) )
+      n.connection.destroy()
+      await new Promise( ( r ) => setTimeout( r, 400 ) )
+
+      const closing = chnl.close( { "timeout": 1000 } ).catch( ( e ) => e )
+      const closed = await closing
+      n2.destroy()
+      p.destroy()
+
+      expect( closed ).to.include( { "action": "close", "uuid": openuuid } )
+      expect( closed ).to.not.have.property( "reason" )
+      expect( events.map( ( e ) => e.action ) ).to.deep.equal( [ "close" ] )
+    } )
+
+    it( "listen mode: an open waiting when its node drops is rejected", async function() {
+
+      /* No open timer guards an open in listen mode, so one whose node went
+        away waited for good (RTP-36). */
+      const p = await listenfornodes( 2000 )
+      const n = await connectingnode( undefined, { "onopen": () => {} } )
+
+      const opening = prtp.openchannel()
+      await new Promise( ( r ) => setTimeout( r, 50 ) )
+      n.connection.destroy()
+      const err = await rejection( opening )
+      p.destroy()
+
+      expect( err ).to.be.an( "error" )
+      expect( err.message ).to.equal( "Connection closed whilst waiting for open" )
     } )
   } )
 } )
