@@ -275,8 +275,11 @@ Everything from any other address is dropped: not counted, played, forwarded or 
 - `in.source`: `{ address, port }`, the source media was last taken from (absent if nothing arrived)
 - `in.sourcechanges`: times the source moved to another address
 - `in.foreign`: datagrams dropped because they came from another address
+- `in.rtcpforeign`: RTCP datagrams dropped on the P+1 port because they came from another IP
 
-Secure (DTLS-SRTP) relay legs keep their own rule: only an authenticated packet moves them. RTCP on the separate P+1 port (no rtcp-mux) is still read from any address; it feeds only the RTCP figures in the stats, never media.
+RTCP on the separate P+1 port (no rtcp-mux) is taken only from the source's IP, from any port: behind a NAT the far end's RTCP socket gets a mapping of its own, so its port is not the source's port + 1. Before media names the source, it is taken from the IP `remote()` gave (or the source's before a later `remote()`), and from nobody else. It never moves the source, and it feeds only the RTCP figures in the stats. Under rtcp-mux, RTCP arrives on the RTP port and follows the rules above.
+
+Secure (DTLS-SRTP) relay legs keep their own rule: only an authenticated packet moves them.
 
 ### Play
 

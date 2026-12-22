@@ -118,7 +118,7 @@ Each `Command` is received in the actor's `tokio::select!` loop ahead of the nex
 | `rust/src/channel/commands.rs` | `Command` enum (Remote, Play, Record, Dtmf, Mix group bind/unbind, etc) plus `Handle` (cheap-cloneable mpsc sender held by JS). |
 | `rust/src/channel/tick.rs` | The 20 ms pipeline. Contains `run()`, `drain_inbound()`, `classify_and_route()`, plus inline DTMF / mix / echo outbound paths. |
 | `rust/src/channel/rtp.rs` | `RtpPacket` plus free functions for header getters/setters. Payload type constants. |
-| `rust/src/channel/source.rs` | `SourceLatch` — the one address a channel takes media from and sends to. The recv loop drops every datagram from anywhere else before it is counted or played; `remote()` starts it over. |
+| `rust/src/channel/source.rs` | `SourceLatch` — the one address a channel takes media from and sends to. The recv loop drops every datagram from anywhere else before it is counted or played, and the P+1 RTCP loop every report from another IP; `remote()` starts it over. |
 | `rust/src/channel/jitter.rs` | `JitterBuffer` — sn-indexed reorder buffer, water-level prime, OOR drop. |
 | `rust/src/channel/mixer.rs` | `MixGroupShared` + `MixMember`. Shared state for N-way mix, accessed under `parking_lot::Mutex` from multiple actors. `deposit`, `summed_minus`, `total_other_deposits`, `tombstone`. |
 | `rust/src/channel/player.rs` | `Player` + `SoundSoupSpec`. Playlist driver; reads WAV frames via `soundfile::WavReader`. |

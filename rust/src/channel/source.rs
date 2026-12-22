@@ -24,8 +24,12 @@
 // * `remote()` starts over (`signal`). The signalled address is sent to
 //   until the next datagram names the source again.
 //
+// RTCP on the separate P+1 port (no rtcp-mux) is taken only from the
+// source's IP (`admits_rtcp`); it never moves the source.
+//
 // Secure relay legs authenticate every datagram instead (recv_loop.rs) and
-// only record their source here (`set`), for the close stats.
+// only record their source here (`set`), for the close stats and the P+1
+// check.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -110,7 +114,7 @@ pub enum Admit {
 }
 
 /// The close stats' view of the source: `in.source` (absent if nothing
-/// arrived), `in.sourcechanges` and `in.foreign`.
+/// arrived), `in.sourcechanges`, `in.foreign` and `in.rtcpforeign`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourceStats {
     pub addr: Option<SocketAddr>,
@@ -118,6 +122,8 @@ pub struct SourceStats {
     pub changes: u64,
     /// Datagrams from any other address, dropped.
     pub foreign: u64,
+    /// RTCP datagrams on the P+1 port from any other IP, dropped.
+    pub rtcp_foreign: u64,
 }
 
 #[derive(Debug, Default)]
@@ -135,6 +141,8 @@ pub struct SourceLatch {
     pub foreign: u64,
     /// Times the source moved to another address after it was first learned.
     pub changes: u64,
+    /// RTCP datagrams on the P+1 port refused by `admits_rtcp`.
+    pub rtcp_foreign: u64,
 }
 
 impl SourceLatch {
@@ -151,6 +159,7 @@ impl SourceLatch {
             addr: self.source.or(self.previous),
             changes: self.changes,
             foreign: self.foreign,
+            rtcp_foreign: self.rtcp_foreign,
         }
     }
 
@@ -202,6 +211,31 @@ impl SourceLatch {
                 Admit::Foreign
             }
         }
+    }
+
+    /// May RTCP from `peer` on the separate P+1 port (no rtcp-mux) be taken?
+    /// Only from the source's IP. Any port: behind a NAT the far end's RTCP
+    /// socket gets a mapping of its own, unrelated to its RTP port's, and
+    /// RTCP only ever feeds the stats, so the IP is enough.
+    ///
+    /// Before a source is learned (or while `remote()` is starting over),
+    /// from the IP `remote()` gave, or the previous source's: signalling
+    /// vouches for the one, and the other was the source a moment ago. A
+    /// far end's first report comes seconds after its first RTP (RFC 3550
+    /// §6.2 holds it back half an interval), so in practice the source is
+    /// known by then, and nobody else can plant reports before media starts.
+    pub fn admits_rtcp(&mut self, peer: SocketAddr) -> bool {
+        let ok = match self.source {
+            Some(s) => s.ip() == peer.ip(),
+            None => [self.previous, self.signalled]
+                .into_iter()
+                .flatten()
+                .any(|a| a.ip() == peer.ip()),
+        };
+        if !ok {
+            self.rtcp_foreign += 1;
+        }
+        ok
     }
 
     /// Make `peer` the source. Returns the source it replaced (after
@@ -383,5 +417,36 @@ mod tests {
         );
         assert_eq!(l.changes, 1);
         assert_eq!(l.admit(addr(NAT), Claim::Media, t0), Admit::Foreign);
+    }
+
+    #[test]
+    fn rtcp_is_taken_only_from_the_source_ip_on_any_port() {
+        let t0 = Instant::now();
+        let sdp = |port| SocketAddr::from(([192, 0, 2, 1], port));
+        let nat = |port| SocketAddr::from(([203, 0, 113, 9], port));
+        let stranger = SocketAddr::from(([198, 51, 100, 7], 4001));
+        let mut l = SourceLatch::default();
+        // Nothing heard and nothing signalled: nobody's reports are taken.
+        assert!(!l.admits_rtcp(sdp(4001)));
+        // remote() vouches for its IP until media names the source.
+        l.signal(sdp(4000));
+        assert!(l.admits_rtcp(sdp(4001)));
+        assert!(!l.admits_rtcp(stranger));
+        // The far end is behind a NAT: its media comes from another IP,
+        // and its RTCP from a port that is not its RTP port + 1.
+        l.admit(nat(31000), Claim::Media, t0);
+        assert!(l.admits_rtcp(nat(52817)));
+        assert!(!l.admits_rtcp(sdp(4001)));
+        assert!(!l.admits_rtcp(stranger));
+        // A later remote() starts over: the source a moment ago and the
+        // new signalled address are both vouched for, nobody else.
+        l.signal(sdp(4100));
+        assert!(l.admits_rtcp(nat(52817)));
+        assert!(l.admits_rtcp(sdp(4101)));
+        assert!(!l.admits_rtcp(stranger));
+        // RTCP never moves the source.
+        assert_eq!(l.source(), None);
+        assert_eq!(l.stats().rtcp_foreign, 5);
+        assert_eq!(l.foreign, 0);
     }
 }

@@ -148,6 +148,7 @@ class proxy {
  *   nothing arrived
  * @property {number} in.sourcechanges - times the source moved to another address (each logged, old and new)
  * @property {number} in.foreign - datagrams from any other address, dropped
+ * @property {number} in.rtcpforeign - RTCP datagrams on the P+1 port from any IP but the source's, dropped
  * @property {object} out - out traffic statistics
  */
 

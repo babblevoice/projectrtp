@@ -1392,6 +1392,10 @@ pub fn open_channel(env: Env, params: Object, callback: JsFunction) -> Result<Ch
                         "foreign",
                         env.create_int64(stats.source.foreign as i64)?,
                     )?;
+                    in_o.set_named_property(
+                        "rtcpforeign",
+                        env.create_int64(stats.source.rtcp_foreign as i64)?,
+                    )?;
                     out_o.set_named_property("count", env.create_int64(stats.out_count as i64)?)?;
                     // Matches the C++ close-stats shape used by lib/node.js + the
                     // proxy tests that assert `msg.stats.{in,out,tick}` exist.

@@ -2,7 +2,8 @@
   RTP-38: a channel takes media from one source at a time. Two senders to one
   channel's port: only the source is played (echoed) and sent to. Another
   address takes over only once the source has been quiet for 5 s (a NAT
-  rebind), or when remote() names it.
+  rebind), or when remote() names it. RTCP on the P+1 port is taken only from
+  the source's IP.
 */
 
 const expect = require( "chai" ).expect
@@ -52,6 +53,29 @@ function stream( sock, port, ssrc, fill, count, delayms = 0 ) {
       }, 20 )
     }, delayms )
   } )
+}
+
+/**
+ * A receiver report about `aboutssrc` (as projectrtprtcp.js builds one).
+ * @param { number } senderssrc
+ * @param { number } aboutssrc
+ * @param { number } fraction
+ * @param { number } cumulative
+ * @returns { Buffer }
+ */
+function buildrr( senderssrc, aboutssrc, fraction, cumulative ) {
+  const b = Buffer.alloc( 32 )
+  b[ 0 ] = 0x80 | 0x01 /* V=2, RC=1 */
+  b[ 1 ] = 201
+  b.writeUInt16BE( 7, 2 ) /* (32 bytes / 4) - 1 */
+  b.writeUInt32BE( senderssrc >>> 0, 4 )
+  b.writeUInt32BE( aboutssrc >>> 0, 8 )
+  b[ 12 ] = fraction
+  b[ 13 ] = ( cumulative >> 16 ) & 0xff
+  b[ 14 ] = ( cumulative >> 8 ) & 0xff
+  b[ 15 ] = cumulative & 0xff
+  /* ext highest seq, jitter, LSR and DLSR are 0 */
+  return b
 }
 
 /**
@@ -155,5 +179,43 @@ describe( "rtpchannel source", function() {
     expect( d.stats.in.count + d.stats.in.foreign ).to.equal( sent )
     expect( d.stats.in.source ).to.deep.equal( { "address": "127.0.0.1", "port": b.port } )
     expect( d.stats.in.sourcechanges ).to.equal( 1 )
+  } )
+
+  it( "takes RTCP on its P+1 port only from the source's IP", async function() {
+    this.timeout( 5000 )
+    this.slow( 2000 )
+
+    const far = await peer()
+    /* The far end's RTCP comes from a port of its own, not its RTP port + 1,
+       as it does behind a NAT */
+    const farrtcp = await peer()
+    const stranger = dgram.createSocket( "udp4" )
+    await new Promise( ( r ) => stranger.bind( 0, "127.0.0.2", r ) )
+    let closed
+    const close = new Promise( ( r ) => closed = r )
+
+    const channel = await projectrtp.openchannel(
+      { "remote": { "address": "127.0.0.1", "port": far.port, "codec": 0 } },
+      ( d ) => { if( "close" === d.action ) closed( d ) } )
+
+    await stream( far.sock, channel.local.port, 0x1111, 0xaa, 10 )
+    farrtcp.sock.send( buildrr( 0x1111, channel.local.ssrc, 25, 12 ),
+      channel.local.port + 1, "127.0.0.1" )
+    await new Promise( ( r ) => setTimeout( r, 50 ) )
+    stranger.send( buildrr( 0x2222, channel.local.ssrc, 99, 999 ),
+      channel.local.port + 1, "127.0.0.1" )
+    await new Promise( ( r ) => setTimeout( r, 200 ) )
+    channel.close()
+    const d = await close
+
+    far.sock.close()
+    farrtcp.sock.close()
+    stranger.close()
+
+    /* The far end's report, not the stranger's */
+    expect( d.stats.rtcp.out.fractionlost ).to.equal( 25 )
+    expect( d.stats.rtcp.out.cumulativelost ).to.equal( 12 )
+    expect( d.stats.in.rtcpforeign ).to.equal( 1 )
+    expect( d.stats.in.foreign ).to.equal( 0 )
   } )
 } )

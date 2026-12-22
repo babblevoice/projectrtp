@@ -24,6 +24,7 @@ use super::dtls_session::{remote_srtp_params, SrtpKeyingMaterial};
 use super::rtcp::{self, ReportBlock, RtcpItem};
 use super::rtcp_stats::{RemoteReport, RxStats};
 use super::rtp;
+use super::source::SourceLatch;
 use webrtc_srtp::protection_profile::ProtectionProfile;
 
 pub struct RtcpLoopConfig {
@@ -38,6 +39,9 @@ pub struct RtcpLoopConfig {
     /// case inbound RTCP is treated as cleartext.
     pub key_rx: watch::Receiver<Option<SrtpKeyingMaterial>>,
     pub cancel: CancellationToken,
+    /// The channel's media source (see source.rs): RTCP is taken only from
+    /// its IP.
+    pub source: Arc<PLMutex<SourceLatch>>,
 }
 
 pub fn spawn(cfg: RtcpLoopConfig) -> tokio::task::JoinHandle<()> {
@@ -55,6 +59,9 @@ async fn run(cfg: RtcpLoopConfig) {
             _ = cfg.cancel.cancelled() => break,
             result = cfg.sock.recv_from(&mut buf) => {
                 match result {
+                    // Anyone else's reports would be folded into the call's
+                    // stats (loss, jitter, RTT) as the far end's.
+                    Ok((_, peer)) if !cfg.source.lock().admits_rtcp(peer) => {}
                     Ok((n, _peer)) => {
                         maybe_build_decrypt(&cfg.key_rx, &mut srtcp_decrypt);
                         let profile = cfg.key_rx.borrow().as_ref().map(|k| k.profile);
@@ -269,5 +276,65 @@ mod tests {
             dec.decrypt_rtcp(&protected).is_err(),
             "a tampered SRTCP packet must fail authentication"
         );
+    }
+
+    // RTP-38: on the separate P+1 port a report from any IP but the
+    // source's is dropped and counted, and the source's is taken from
+    // whatever port its NAT gave it.
+    #[tokio::test]
+    async fn p1_rtcp_is_taken_only_from_the_source_ip() {
+        use std::time::Duration;
+
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let to = sock.local_addr().unwrap();
+        let local_ssrc = 0x1111_2222;
+        let source = Arc::new(PLMutex::new(SourceLatch::default()));
+        // The far end's RTP came from 127.0.0.1:5000.
+        source
+            .lock()
+            .set("127.0.0.1:5000".parse().unwrap(), Instant::now());
+        let remote_report = Arc::new(PLMutex::new(RemoteReport::default()));
+        let (_key_tx, key_rx) = watch::channel(None);
+        let cancel = CancellationToken::new();
+        let task = spawn(RtcpLoopConfig {
+            sock,
+            rx_stats: Arc::new(PLMutex::new(RxStats::new(8000))),
+            remote_report: remote_report.clone(),
+            local_ssrc,
+            key_rx,
+            cancel: cancel.clone(),
+            source: source.clone(),
+        });
+        let rr = |fraction_lost| {
+            let block = ReportBlock {
+                ssrc: local_ssrc,
+                fraction_lost,
+                cumulative_lost: 0,
+                ext_highest_seq: 0,
+                jitter: 0,
+                lsr: 0,
+                dlsr: 0,
+            };
+            rtcp::build_compound(0x3333_4444, None, &[block], None, false)
+        };
+
+        // The far end's report, from a port that is not 5001, then a
+        // stranger's from another IP. Loopback keeps them in order, so once
+        // the stranger's is counted the far end's has been read.
+        let far = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        far.send_to(&rr(25), to).await.unwrap();
+        let stranger = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+        stranger.send_to(&rr(99), to).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while source.lock().rtcp_foreign == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert_eq!(source.lock().rtcp_foreign, 1);
+        let report = *remote_report.lock();
+        assert!(report.valid);
+        assert_eq!(report.fraction_lost, 25, "the stranger's report was taken");
+        cancel.cancel();
+        task.await.unwrap();
     }
 }

@@ -320,6 +320,7 @@ pub fn spawn_with_sockets(
         local_ssrc: state.ssrc,
         key_rx: srtp_key_rx,
         cancel: cancel.clone(),
+        source: state.source.clone(),
     });
 
     state.recv_cancel = Some(cancel);
