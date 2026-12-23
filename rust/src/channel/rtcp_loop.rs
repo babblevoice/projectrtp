@@ -53,7 +53,8 @@ async fn run(cfg: RtcpLoopConfig) {
         tokio::select! {
             biased;
             _ = cfg.cancel.cancelled() => break,
-            result = cfg.sock.recv_from(&mut buf) => {
+            // The peer as plain IPv4 for an IPv4 sender (RTP-44).
+            result = crate::udp::recv_from(&cfg.sock, &mut buf) => {
                 match result {
                     Ok((n, _peer)) => {
                         maybe_build_decrypt(&cfg.key_rx, &mut srtcp_decrypt);

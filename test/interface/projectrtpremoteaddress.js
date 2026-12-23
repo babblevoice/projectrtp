@@ -3,8 +3,14 @@ A channel's remote address must be an IP address (RTP-43). A hostname is
 refused with an error the caller sees, rather than resolved: before, a channel
 given one opened with nowhere to send, and nothing said so.
 
-The endpoints here only listen and never send, so a packet reaching one was
-sent to the remote the channel was given, not to a source it latched.
+An IPv6 address is sent to (RTP-44): the channel's sockets are dual-stack.
+Before, they were bound to 0.0.0.0, so an IPv6 remote was taken and got
+nothing. The IPv6 tests need ::1, which a container whose network has no IPv6
+lacks; there they are skipped.
+
+Unless a test says otherwise, the endpoints here only listen and never send,
+so a packet reaching one was sent to the remote the channel was given, not to
+a source it latched.
 */
 
 const expect = require( "chai" ).expect
@@ -43,6 +49,34 @@ async function listener( family = "udp4", address = "127.0.0.1" ) {
     "received": () => count,
     "close": () => sock.close()
   }
+}
+
+/**
+ * Whether ::1 can be used here.
+ * @returns { Promise< boolean > }
+ */
+async function hasloopback6() {
+  try {
+    const ep = await listener( "udp6", "::1" )
+    ep.close()
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * One 20 mS PCMU packet.
+ * @param { number } sn
+ * @returns { Buffer }
+ */
+function rtppacket( sn ) {
+  const header = Buffer.alloc( 12 )
+  header[ 0 ] = 0x80
+  header.writeUInt16BE( sn & 0xffff, 2 )
+  header.writeUInt32BE( ( sn * 160 ) >>> 0, 4 )
+  header.writeUInt32BE( 0x44, 8 )
+  return Buffer.concat( [ header, Buffer.alloc( 160 ).fill( 0xff ) ] )
 }
 
 /**
@@ -113,6 +147,87 @@ describe( "channel remote address", function() {
     expect( chan.remote( { "address": "2001:db8::5", "port": 20002, "codec": 0 } ) ).to.be.true
     expect( chan.remote( { "address": "::ffff:127.0.0.1", "port": 20002, "codec": 0 } ) ).to.be.true
     await closechannel( chan )
+  } )
+
+  it( "an IPv6 remote gets the channel's audio", async function() {
+    if( !await hasloopback6() ) this.skip()
+    this.timeout( 3000 )
+    this.slow( 1500 )
+
+    const ep = await listener( "udp6", "::1" )
+    const chan = await prtp.openchannel( { "remote": { "address": "::1", "port": ep.port, "codec": 0 } } )
+    expect( chan.play( { "loop": true, "files": [ { "wav": tonefile } ] } ) ).to.be.true
+    await wait( 500 )
+    await closechannel( chan )
+    ep.close()
+
+    expect( ep.received() ).to.be.above( 10 )
+  } )
+
+  it( "remote() moves an IPv4 remote to an IPv6 one", async function() {
+    if( !await hasloopback6() ) this.skip()
+    this.timeout( 3000 )
+    this.slow( 1500 )
+
+    const a = await listener()
+    const b = await listener( "udp6", "::1" )
+    const chan = await prtp.openchannel( { "remote": { "address": "127.0.0.1", "port": a.port, "codec": 0 } } )
+    expect( chan.play( { "loop": true, "files": [ { "wav": tonefile } ] } ) ).to.be.true
+    await wait( 300 )
+    expect( chan.remote( { "address": "::1", "port": b.port, "codec": 0 } ) ).to.be.true
+    const ata = a.received()
+    await wait( 300 )
+    await closechannel( chan )
+    a.close()
+    b.close()
+
+    expect( ata ).to.be.above( 5 )
+    expect( b.received() ).to.be.above( 5 )
+  } )
+
+  /* Linux delivers a send to ::ffff:127.0.0.1 from a dual-stack socket too,
+     so this shows a mapped remote gets audio; that it is taken as IPv4 is
+     pinned by the Rust test remote_ip_takes_ipv4_and_ipv6 */
+  it( "an IPv4-mapped remote gets the channel's audio", async function() {
+    this.timeout( 3000 )
+    this.slow( 1500 )
+
+    const ep = await listener()
+    const chan = await prtp.openchannel( { "remote": { "address": "::ffff:127.0.0.1", "port": ep.port, "codec": 0 } } )
+    expect( chan.play( { "loop": true, "files": [ { "wav": tonefile } ] } ) ).to.be.true
+    await wait( 500 )
+    await closechannel( chan )
+    ep.close()
+
+    expect( ep.received() ).to.be.above( 10 )
+  } )
+
+  it( "a channel takes audio from an IPv6 far end and answers it there", async function() {
+    if( !await hasloopback6() ) this.skip()
+    this.timeout( 3000 )
+    this.slow( 2000 )
+
+    /* this far end sends: the channel has no remote, and echoes to the
+       source its first packet gives it */
+    const far = dgram.createSocket( "udp6" )
+    let echoed = 0
+    far.on( "message", () => echoed++ )
+    await new Promise( ( r ) => far.bind( 0, "::1", () => r( undefined ) ) )
+
+    const chan = await prtp.openchannel( { "remote": { "port": 20000, "codec": 0 } } )
+    const closed = new Promise( ( r ) => chan.em.once( "close", r ) )
+    expect( chan.echo() ).to.be.true
+    for( let sn = 0; 50 > sn; sn++ ) {
+      far.send( rtppacket( sn ), chan.local.port, "::1" )
+      await wait( 20 )
+    }
+    await wait( 200 )
+    chan.close()
+    const ev = await closed
+    far.close()
+
+    expect( ev.stats.in.count ).to.be.above( 40 )
+    expect( echoed ).to.be.above( 30 )
   } )
 
   it( "a remote with no address still opens a channel", async function() {

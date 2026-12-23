@@ -256,7 +256,7 @@ A channel's `remote.address`, given to `openchannel` or `channel.remote()`, must
 
 A remote with no address (or no remote) opens a channel that sends nothing until `remote()` gives it one, or until the far end's first packet latches it.
 
-An IPv6 address is taken, but a channel's sockets are bound to IPv4 only (`0.0.0.0`), so nothing is sent to an IPv6 remote and nothing arrives from one.
+An IPv6 remote works like an IPv4 one: a channel's RTP and RTCP sockets are dual-stack (bound to `[::]` with `IPV6_V6ONLY` off), so they send to and receive from both. An IPv4-mapped address (`::ffff:a.b.c.d`) is the IPv4 address it carries. Where the kernel has no IPv6 at all (booted with `ipv6.disable=1`), or off Linux, the sockets are IPv4 only, as before RTP-44, and stderr says so once. The node must have IPv6 to reach an IPv6 remote: inside a container that means an IPv6 network as well. An IPv6 remote the node can't send to, because the sockets are IPv4 only or the kernel has no route to it (IPv6 switched off in the container, say), is still taken, and stderr says so: nothing is sent until the far end's first packet gives a source the node can reach.
 
 ## Stats
 

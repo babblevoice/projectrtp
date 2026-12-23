@@ -6,7 +6,7 @@
 // swallowed) — it lands with the integration test pass when real JS callers
 // exercise it.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -886,7 +886,8 @@ type BindTuple = (
 /// when the pool is non-empty. If a bind *does* fail (port held by another
 /// process on the same box, say), we release back to the pool and try the
 /// next available entry — bounded by `MAX_POOL_TRIES` so a truly exhausted
-/// pool reports promptly.
+/// pool reports promptly. Both sockets are dual-stack where the host has
+/// IPv6, so a channel can send to an IPv6 remote (`crate::udp`, RTP-44).
 fn bind_from_pool() -> Result<BindTuple> {
     const MAX_POOL_TRIES: usize = 16;
     let mut last_err: Option<std::io::Error> = None;
@@ -894,9 +895,7 @@ fn bind_from_pool() -> Result<BindTuple> {
         let Some(port) = crate::portpool::acquire() else {
             return Err(Error::from_reason("no available rtp ports in pool"));
         };
-        let rtp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-        let rtcp_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port + 1);
-        let rtp = match std::net::UdpSocket::bind(rtp_addr) {
+        let rtp = match crate::udp::bind(port) {
             Ok(s) => s,
             Err(e) => {
                 last_err = Some(e);
@@ -904,8 +903,16 @@ fn bind_from_pool() -> Result<BindTuple> {
                 continue;
             }
         };
-        let rtcp = match std::net::UdpSocket::bind(rtcp_addr) {
+        let rtcp = match crate::udp::bind(port + 1) {
             Ok(s) => s,
+            Err(e) => {
+                last_err = Some(e);
+                crate::portpool::release(port);
+                continue;
+            }
+        };
+        let rtp_addr = match rtp.local_addr() {
+            Ok(a) => a,
             Err(e) => {
                 last_err = Some(e);
                 crate::portpool::release(port);
@@ -926,10 +933,11 @@ fn bind_from_pool() -> Result<BindTuple> {
 
 /// Ephemeral-bind fallback for when the pool is uninitialized — still
 /// requires an even RTP port so RTCP = P+1 is semantically correct.
+/// Dual-stack where the host allows, as `bind_from_pool`.
 fn bind_ephemeral() -> Result<BindTuple> {
     let mut last_err: Option<std::io::Error> = None;
     for _ in 0..64 {
-        let rtp = match std::net::UdpSocket::bind("0.0.0.0:0") {
+        let rtp = match crate::udp::bind(0) {
             Ok(s) => s,
             Err(e) => {
                 last_err = Some(e);
@@ -947,8 +955,7 @@ fn bind_ephemeral() -> Result<BindTuple> {
         if p % 2 != 0 {
             continue;
         }
-        let rtcp_addr = SocketAddr::new(la.ip(), p + 1);
-        match std::net::UdpSocket::bind(rtcp_addr) {
+        match crate::udp::bind(p + 1) {
             Ok(rtcp) => return Ok((rtp, rtcp, la, None)),
             Err(e) => {
                 last_err = Some(e);
@@ -1193,8 +1200,11 @@ fn extract_remote_addr(params: &Object) -> Result<Option<SocketAddr>> {
 /// caller sees, and a line on stderr: a hostname is not resolved here, as a
 /// DNS lookup does not belong on the media path, and before this a channel
 /// given one opened with nowhere to send and said nothing (RTP-43). An IPv6
-/// address is taken, though the sockets are bound to IPv4 only
-/// (`bind_from_pool`), so nothing reaches it.
+/// address is taken and sent to: the sockets are dual-stack (RTP-44,
+/// `crate::udp`). An IPv6 remote this host can't send to gets a line on
+/// stderr saying so: the sockets are IPv4 only here, or the kernel has no
+/// route to it (IPv6 switched off in a container, say). It is still taken,
+/// as the far end's first packet can latch a source that can be reached.
 fn remote_ip(remote: &Object) -> Result<Option<IpAddr>> {
     let value = remote.get_named_property::<napi::JsUnknown>("address")?;
     let parsed = match value.get_type()? {
@@ -1204,17 +1214,32 @@ fn remote_ip(remote: &Object) -> Result<Option<IpAddr>> {
         }
         _ => Err("remote address is not a string: it must be an IP address".to_string()),
     };
-    parsed.map(Some).map_err(|reason| {
+    let ip = parsed.map_err(|reason| {
         eprintln!("projectrtp: {reason}");
         Error::new(Status::InvalidArg, reason)
-    })
+    })?;
+    if let IpAddr::V6(v6) = ip {
+        let why = if crate::udp::dual_stack() {
+            crate::udp::reach_ipv6(v6).err().map(|e| e.to_string())
+        } else {
+            Some("channel sockets are IPv4 only here".to_string())
+        };
+        if let Some(why) = why {
+            eprintln!(
+                "projectrtp: remote address {ip} is IPv6, but this host can't send to it ({why}), so nothing is sent until the far end's first packet gives a source it can reach"
+            );
+        }
+    }
+    Ok(Some(ip))
 }
 
 /// The rule `remote_ip` applies to a string: an IPv4 or IPv6 address, as
 /// an SDP `c=` line holding an address gives it (no brackets, no port, no
-/// zone). Returns the reason it was refused otherwise.
+/// zone). Returns the reason it was refused otherwise. An IPv4-mapped
+/// address (`::ffff:a.b.c.d`) is the IPv4 address it carries, as the
+/// receive side sees an IPv4 peer (`crate::udp::canonical`).
 fn parse_remote_ip(address: &str) -> std::result::Result<IpAddr, String> {
-    address.parse::<IpAddr>().map_err(|_| {
+    address.parse::<IpAddr>().map(|ip| ip.to_canonical()).map_err(|_| {
         format!(
             "remote address {address:?} is not an IP address: a hostname must be resolved before it is given to projectrtp"
         )
@@ -1670,13 +1695,8 @@ mod tests {
                 "2001:db8::5",
                 "2001:db8::5".parse::<std::net::Ipv6Addr>().unwrap().into(),
             ),
-            (
-                "::ffff:192.0.2.1",
-                "::ffff:192.0.2.1"
-                    .parse::<std::net::Ipv6Addr>()
-                    .unwrap()
-                    .into(),
-            ),
+            // IPv4-mapped: the IPv4 address it carries (RTP-44).
+            ("::ffff:192.0.2.1", IpAddr::from([192, 0, 2, 1])),
         ] {
             assert_eq!(parse_remote_ip(given), Ok(want), "{given}");
         }
