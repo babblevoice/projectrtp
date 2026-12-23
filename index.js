@@ -217,8 +217,9 @@ class proxy {
  * @param { string } properties.remote.address - the remote host's IP address. A hostname is refused,
  *   not resolved: the open rejects (and channel.remote() throws) with an error saying so, and a line
  *   goes to stderr. Resolve it before calling. A remote with no address opens a channel that sends
- *   once remote() gives one, or once the far end's first packet latches it. An IPv6 address is taken,
- *   but the channel's sockets are IPv4 only, so nothing is sent to it
+ *   once remote() gives one, or once the far end's first packet latches it. An IPv6 address is sent
+ *   to: the channel's sockets are dual-stack. If this host can't send to it (no IPv6, or no route to
+ *   it), it is still taken and stderr says so
  * @param { number } properties.remote.codec - the remote codec as a number. On a relay leg: the
  *   payload type of the leg's primary (video) codec; a forwarded packet sent under the source leg's
  *   primary PT goes out under this leg's primary PT

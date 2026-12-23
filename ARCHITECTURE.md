@@ -34,6 +34,7 @@ graph TB
 
   subgraph Shared["Cross-channel services"]
     pool["portpool.rs<br/>even-port FIFO<br/>(Global Mutex)"]
+    udp["udp.rs<br/>dual-stack channel sockets"]
     mixer["mixer.rs<br/>MixGroupShared<br/>(Arc&lt;parking_lot::Mutex&gt;)<br/>members[] + deposits"]
     codec["codec.rs + ilbc.rs<br/>G.711 pure Rust<br/>G.722 via ezk-g722<br/>iLBC via libilbc FFI"]
   end
@@ -126,6 +127,7 @@ Each `Command` is received in the actor's `tokio::select!` loop ahead of the nex
 | `rust/src/channel/dtls_session.rs`, `dtls.rs` | DTLS handshake (rustls-based). Currently stub — certificate fingerprint exposed but no handshake driving yet. |
 | `rust/src/channel/srtp_ctx.rs` | SRTP context (libsrtp2 FFI). Stub; lands alongside DTLS-SRTP. |
 | `rust/src/portpool.rs` | Global even-port FIFO. `run({ports:{start,end}})` fills it; `openchannel` acquires, `ChannelState::Drop` releases. `PortReservation` RAII guard. |
+| `rust/src/udp.rs` | Binds a channel's RTP and RTCP sockets dual-stack (`[::]`, `IPV6_V6ONLY` off), or IPv4 only where the kernel has no IPv6 or off Linux (found once). `reach_ipv6()` asks the kernel for a route to an IPv6 remote without sending. `canonical()` turns the IPv4-mapped peer an IPv4 sender arrives as back into IPv4; both receive loops (`recv_loop.rs`, `rtcp_loop.rs`) read through `recv_from()`, which applies it to every datagram. |
 | `rust/src/codec.rs` | `Transcoder` struct + pure-Rust G.711 (ported from spandsp tables). Lazy-inits G.722 (`ezk-g722`) and iLBC on first use. Recognises up to two iLBC dynamic PTs (self + peer) for RFC dynamic-PT negotiation. |
 | `rust/src/ilbc.rs` | Safe wrapper over the 6 libilbc functions we need (encode/decode 20 ms frames). Docker builds libilbc from `libilbc/` via CMake; Fedora / Debian expect the system `-devel`/`-dev` package. |
 | `rust/src/firfilter.rs` | `DcFilter`, `MaFilter`, `Lowpass3_4k16k`. Reused by recorder power calc + barge-in detector + codec anti-alias. |

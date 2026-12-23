@@ -340,7 +340,9 @@ async fn run(cfg: RecvLoopConfig) {
         tokio::select! {
             biased;
             _ = cfg.cancel.cancelled() => break,
-            result = cfg.sock.recv_from(&mut buf) => {
+            // An IPv4 peer arrives IPv4-mapped on the dual-stack socket:
+            // crate::udp::recv_from gives it as plain IPv4 (RTP-44).
+            result = crate::udp::recv_from(&cfg.sock, &mut buf) => {
                 match result {
                     Ok((n, peer)) => {
                         handle_packet(&cfg, &buf[..n], peer, &mut srtcp_decrypt, &mut srtp_decrypt, &mut gates).await;

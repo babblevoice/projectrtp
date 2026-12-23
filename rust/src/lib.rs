@@ -25,6 +25,7 @@ mod rtpbuffer;
 mod soundfile;
 mod stun;
 mod tone;
+mod udp;
 
 /// Default port range if none is supplied. Matches the C++ defaults in
 /// projectrtpnodemain.cpp.
