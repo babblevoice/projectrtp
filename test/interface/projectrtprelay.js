@@ -55,6 +55,9 @@ What is pinned, and why:
 
 const expect = require( "chai" ).expect
 const dgram = require( "dgram" )
+const fs = require( "fs" )
+const path = require( "path" )
+const { execFile } = require( "child_process" )
 
 const projectrtp = require( "../../index" ).projectrtp
 
@@ -210,6 +213,32 @@ describe( "rtprelay", function() {
     await Promise.all( closed )
     alice.close()
     bob.close()
+  } )
+
+  it( "relays a packet sent straight after openchannel and mix, on a slow runtime", async function() {
+
+    /* openchannel used to resolve with the leg's remote only queued for its
+       actor, and a relay leg drops what reaches it before its remote is
+       applied. Pinned to one CPU the actor often runs after the first packet
+       has gone through (on main it lost 7 to 13 in 50), so the rounds run in
+       a child pinned to the first CPU this process may use. */
+    let first
+    try {
+      const allowed = fs.readFileSync( "/proc/self/status", "utf8" ).match( /^Cpus_allowed_list:\s*(\d+)/m )
+      first = allowed && allowed[ 1 ]
+    } catch( e ) { /* not Linux */ }
+    if( !first || !fs.existsSync( "/usr/bin/taskset" ) ) return this.skip()
+
+    this.timeout( 60000 )
+    const child = path.join( __dirname, "..", "util", "relayfirstpacket.js" )
+    const out = await new Promise( ( resolve, reject ) => {
+      execFile( "/usr/bin/taskset", [ "-c", first, process.execPath, child, "50" ], ( err, stdout ) => {
+        if( err ) reject( err )
+        else resolve( stdout )
+      } )
+    } )
+
+    expect( JSON.parse( out.trim().split( "\n" ).pop() ) ).to.deep.equal( { rounds: 50, lost: 0 } )
   } )
 
   it( "keeps upstream loss and reordering visible in the sequence numbers", async function() {

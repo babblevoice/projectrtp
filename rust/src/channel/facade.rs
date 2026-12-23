@@ -242,6 +242,10 @@ pub struct ChannelObject {
     /// with `{ relay: true }`. Also carries its relay group membership,
     /// which `mix()` / `unmix()` manage. See channel/relay.rs.
     relay: Option<Arc<super::relay::RelayShared>>,
+    /// The ack of the Remote command `openchannel` queued for
+    /// `params.remote`, which `remoteapplied()` waits on. `None` when no
+    /// remote was given, or once taken.
+    initial_remote_ack: parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 // The `#[napi]` proc macro on an impl block needs to expand before the
@@ -291,6 +295,21 @@ impl ChannelObject {
     #[napi]
     pub async fn dtmf(&self, digits: String) {
         self.handle.dtmf(digits).await;
+    }
+
+    /// Resolves once the actor has applied the remote `openchannel` was
+    /// given. Until then the channel has no address to send to: a relay leg
+    /// drops what its group forwards to it, and audio has nowhere to go.
+    /// index.js awaits this before `openchannel` resolves, so media sent
+    /// straight after `await openchannel(...)` (or after `mix()`) is not
+    /// lost when the actor is slow to run. Resolves at once when no remote
+    /// was given, on a second call, and if the actor has gone.
+    #[napi]
+    pub async fn remoteapplied(&self) {
+        let rx = self.initial_remote_ack.lock().take();
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
     }
 
     // C++ returns `true`; tests assert `expect(channel.echo()).to.be.true`.
@@ -1548,9 +1567,11 @@ pub fn open_channel(env: Env, params: Object, callback: JsFunction) -> Result<Ch
     // silently revert any remote override applied by the caller.
     // The command queue is empty at this point so `try_send` always
     // succeeds; the actor will apply the remote on its first dispatch.
+    let mut initial_remote_ack = None;
     if let Some(addr) = remote_addr {
         use super::commands::{Command, RemoteConfig};
-        let (ack, _) = tokio::sync::oneshot::channel();
+        let (ack, ack_rx) = tokio::sync::oneshot::channel();
+        initial_remote_ack = Some(ack_rx);
         let cfg = RemoteConfig {
             addr,
             payload_type: remote_pt,
@@ -1577,6 +1598,7 @@ pub fn open_channel(env: Env, params: Object, callback: JsFunction) -> Result<Ch
         mix_slot: std::sync::Mutex::new(None),
         write_senders: parking_lot::Mutex::new(std::collections::HashMap::new()),
         relay: relay_shared,
+        initial_remote_ack: parking_lot::Mutex::new(initial_remote_ack),
     })
 }
 

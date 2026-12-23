@@ -209,7 +209,9 @@ class proxy {
 
 /**
  * @function openchannel
- * @summary Opens a channel and returns a channel object.
+ * @summary Opens a channel and returns a channel object. When properties.remote is given, the
+ *   returned promise resolves once the channel's remote is applied, so media sent to the channel (or
+ *   relayed to it by its group) straight after has an address to go to.
  * @param { Object } [ properties ]
  * @param { string } [ properties.id ] Unique id provided which is simply returned in the channel object
  * @param { Object } [ properties.remote ]
@@ -542,6 +544,13 @@ class projectrtp {
          String conversion. */
       const napiclose = chan.close.bind( chan )
       chan.close = ( options ) => napiclose( "string" === typeof options ? options : undefined )
+
+      /* The native openchannel only queues params.remote for the channel's
+         actor. Wait until it has been applied, so media sent to this channel
+         (or relayed to it by its group) straight after this resolves has an
+         address to go to. Its events are already wired up above, so none is
+         missed while waiting. Older builds have no remoteapplied. */
+      if( "function" === typeof chan.remoteapplied ) await chan.remoteapplied()
 
       /* Wrap the Rust `createReadStream(opts, cb)` napi method so JS gets a
          standard Node `Readable` — pipeable into fs.createWriteStream,
