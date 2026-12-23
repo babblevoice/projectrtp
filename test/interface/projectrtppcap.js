@@ -106,6 +106,24 @@ async function whenarmed( file ) {
 }
 
 /**
+ * The last of the 50 packets goes at 980 ms and its echo is normally back
+ * by about 1210 ms. On a busy machine the sends, and so the echoes, run late,
+ * and finishing the capture at a fixed 1300 ms cuts the last echoes off (seen:
+ * the 50th back at 1366 ms, after a finish at 1351 ms). So wait until all 50
+ * echoes are back, and only then finish. Never less than the old 1300 ms,
+ * never more than 3 s: a capture that stopped on a limit, or a channel that
+ * lost a packet, still ends and lets the test report what it saw.
+ * @param { () => number } echoed - how many echoed rtp packets are back
+ * @returns { Promise< void > }
+ */
+async function waitforechoes( echoed ) {
+  const start = Date.now()
+  while( 3000 > Date.now() - start && ( 1300 > Date.now() - start || 50 > echoed() ) ) {
+    await new Promise( ( r ) => { setTimeout( r, 10 ) } )
+  }
+}
+
+/**
  * Drive a channel with 50 inbound packets and echo, capturing to file.
  * @param { string } file
  * @param { object } pcapoptions
@@ -114,8 +132,9 @@ async function whenarmed( file ) {
  */
 async function capture( file, pcapoptions = {}, finishexplicitly = true ) {
 
+  let echoed = 0
   const server = dgram.createSocket( "udp4" )
-  server.on( "message", () => {} )
+  server.on( "message", ( d ) => { if( isrtp( d ) ) echoed++ } )
   await /** @type { Promise< void > } */ ( new Promise( ( r ) => { server.bind( r ) } ) )
 
   const events = []
@@ -128,7 +147,7 @@ async function capture( file, pcapoptions = {}, finishexplicitly = true ) {
   channel.echo()
 
   for( let i = 0; 50 > i; i++ ) sendpk( i, channel.local.port, server )
-  await new Promise( ( r ) => { setTimeout( r, 1300 ) } )
+  await waitforechoes( () => echoed )
 
   if( finishexplicitly ) channel.pcap( { "finish": true } )
   await new Promise( ( r ) => { setTimeout( r, 200 ) } )
