@@ -421,11 +421,14 @@ describe( "pcap", function() {
       if( "close" === d.action ) done()
     } )
 
-    expect( channela.remote( {
-      "address": "127.0.0.1", "port": channelb.local.port, "codec": 0,
-      "dtls": { "fingerprint": { "hash": channelb.local.dtls.fingerprint }, "mode": "active" }
-    } ) ).to.be.true
-
+    /* The passive side gets its remote first, and the active side only once
+       that is applied. channela sends its ClientHello as soon as it has a
+       remote, and channelb drops one that arrives before its own remote is
+       applied (it has no handshake to hand it to yet), which costs DTLS's
+       1 s retransmit and leaves too little media for the counts below. A
+       channel runs its commands in order, so once channelb's capture is
+       armed its remote is applied, and the capture holds the whole
+       handshake. */
     expect( channelb.remote( {
       "address": "127.0.0.1", "port": channela.local.port, "codec": 0,
       "dtls": { "fingerprint": { "hash": channela.local.dtls.fingerprint }, "mode": "passive" }
@@ -434,6 +437,11 @@ describe( "pcap", function() {
     expect( channelb.pcap( { "file": file } ) ).to.be.true
 
     await whenarmed( file )
+
+    expect( channela.remote( {
+      "address": "127.0.0.1", "port": channelb.local.port, "codec": 0,
+      "dtls": { "fingerprint": { "hash": channelb.local.dtls.fingerprint }, "mode": "active" }
+    } ) ).to.be.true
 
     channela.play( { "loop": true, "files": [ { "wav": "/tmp/pcapringing.wav" } ] } )
     channelb.echo()
