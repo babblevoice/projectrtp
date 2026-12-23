@@ -505,7 +505,11 @@ class projectrtp {
          our end as "0.0.0.0" and look broken to whoever opens it. Default the
          capture's local address to the same address we advertise in SDP —
          which is the address the far end is really sending to. An explicit
-         localaddress in the options still wins. */
+         localaddress in the options still wins.
+
+         Arming is asynchronous: pcap() returns true once the command is
+         queued, and the capture starts when the channel has handled it (the
+         file appearing shows it has). */
       const nativepcap = chan.pcap.bind( chan )
       Object.defineProperty( chan, "pcap", {
         value: ( options = {} ) => nativepcap( { "localaddress": localaddress, ...options } ),

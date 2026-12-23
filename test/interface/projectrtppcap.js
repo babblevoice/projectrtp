@@ -301,9 +301,16 @@ describe( "pcap", function() {
     this.timeout( 6000 )
     this.slow( 3000 )
 
-    const channel = await projectrtp.openchannel( {}, () => {} )
+    let closed
+    const gone = new Promise( ( r ) => { closed = r } )
+    const channel = await projectrtp.openchannel( {}, ( d ) => {
+      if( "close" === d.action ) closed()
+    } )
     expect( channel.pcap( {} ) ).to.be.false
     channel.close()
+
+    /* the leak check runs when this test ends, so the channel must be gone */
+    await gone
   } )
 
   it( "captures a bridged (mixed) call, both legs", async function() {
