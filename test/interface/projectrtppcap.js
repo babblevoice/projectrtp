@@ -91,6 +91,21 @@ function sendpk( sn, dstport, server ) {
  */
 
 /**
+ * channel.pcap() returns true once the command is queued; the channel arms the
+ * capture a moment later, and the writer creates the file only after that. A
+ * datagram that reaches a socket before then is, by design, not captured. So
+ * wait for the file, which proves the capture is armed. A path that cannot be
+ * opened never appears, so give up after a second rather than hang.
+ * @param { string } file
+ * @returns { Promise< void > }
+ */
+async function whenarmed( file ) {
+  for( let i = 0; 200 > i && !fs.existsSync( file ); i++ ) {
+    await new Promise( ( r ) => { setTimeout( r, 5 ) } )
+  }
+}
+
+/**
  * Drive a channel with 50 inbound packets and echo, capturing to file.
  * @param { string } file
  * @param { object } pcapoptions
@@ -109,6 +124,7 @@ async function capture( file, pcapoptions = {}, finishexplicitly = true ) {
   }, ( d ) => { events.push( d ) } )
 
   const armed = channel.pcap( { "file": file, ...pcapoptions } )
+  await whenarmed( file )
   channel.echo()
 
   for( let i = 0; 50 > i; i++ ) sendpk( i, channel.local.port, server )
@@ -321,7 +337,9 @@ describe( "pcap", function() {
 
     /* capture both legs of the bridge at once */
     expect( channela.pcap( { "file": filea } ) ).to.be.true
+    await whenarmed( filea )
     expect( channelb.pcap( { "file": fileb } ) ).to.be.true
+    await whenarmed( fileb )
 
     for( let i = 0; 50 > i; i++ ) sendpk( i, channela.local.port, endpointa )
     await new Promise( ( r ) => { setTimeout( r, 1400 ) } )
@@ -389,6 +407,8 @@ describe( "pcap", function() {
 
     expect( channelb.pcap( { "file": file } ) ).to.be.true
 
+    await whenarmed( file )
+
     channela.play( { "loop": true, "files": [ { "wav": "/tmp/pcapringing.wav" } ] } )
     channelb.echo()
 
@@ -448,6 +468,7 @@ describe( "pcap", function() {
       "remote": { "address": "127.0.0.1", "port": server.address().port, "codec": 0 }
     }, ( d ) => { events.push( d ) } )
     expect( channel.pcap( { "file": file } ) ).to.be.true
+    await whenarmed( file )
 
     for( let i = 0; 30 > i; i++ ) {
       sendpk( i, channel.local.port, server )
@@ -486,6 +507,7 @@ describe( "pcap", function() {
       "remote": { "address": "127.0.0.1", "port": server.address().port, "codec": 0 }
     }, () => {} )
     expect( channel.pcap( { "file": file } ) ).to.be.true
+    await whenarmed( file )
 
     /* a receiver report, to the RTP port + 1 */
     const rr = Buffer.alloc( 8 )
@@ -534,6 +556,7 @@ describe( "pcap", function() {
       () => {} )
     expect( a.mix( b ) ).to.be.true
     expect( a.pcap( { "file": file } ) ).to.be.true
+    await whenarmed( file )
 
     /* alice sends into leg a, which forwards to bob through leg b; bob sends
        into leg b, which forwards to alice through leg a */
